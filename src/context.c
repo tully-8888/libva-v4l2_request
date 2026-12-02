@@ -825,14 +825,27 @@ static int capture_attach_backing(struct v4l2r_context *ctx, int index,
 	struct v4l2r_capture_buffer *capture = &ctx->captures[index];
 	struct v4l2r_surface_backing *backing;
 
-	/* Later surfaces take the layout this queue already negotiated. */
-	if (!surface->backing &&
-	    v4l2r_surface_alloc_capture_backing(ctx, surface) != VA_STATUS_SUCCESS) {
-		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_ALLOCATION,
-			   "backing-alloc", -ENOMEM,
-			   "failed to allocate dma-buf backing for surface 0x%08x",
-			   surface->id);
-		return -ENOMEM;
+	/* Later surfaces take the layout this queue already negotiated.
+	 * Only an allocation failure is reported as out of memory; a surface
+	 * format the queue does not produce is the client's, anything else
+	 * a refused probe of the device. */
+	if (!surface->backing) {
+		VAStatus status = v4l2r_surface_alloc_capture_backing(ctx, surface);
+
+		if (status != VA_STATUS_SUCCESS) {
+			int ret = status == VA_STATUS_ERROR_ALLOCATION_FAILED ? -ENOMEM :
+				  status == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT ? -EINVAL :
+				  -EIO;
+
+			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+				   ret == -ENOMEM ? V4L2R_DIAG_ALLOCATION :
+				   ret == -EINVAL ? V4L2R_DIAG_CLIENT :
+				   V4L2R_DIAG_KERNEL,
+				   "backing-alloc", ret,
+				   "failed to allocate dma-buf backing for surface 0x%08x: %s",
+				   surface->id, strerror(-ret));
+			return ret;
+		}
 	}
 	backing = surface->backing;
 

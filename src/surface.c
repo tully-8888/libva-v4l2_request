@@ -920,8 +920,17 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 			bool ok = !coded || ioctl(fd, VIDIOC_S_FMT, &out) == 0;
 
 			if (ok) {
-				probe_set_bit_depth(fd, coded, pixelformat,
-						    width, height);
+				/* A failed bit-depth probe leaves the size
+				 * unknown (8-bit storage): give up this node. */
+				int depth = probe_set_bit_depth(fd, coded,
+								pixelformat,
+								width, height);
+
+				if (depth < 0) {
+					if (depth == -ENOMEM)
+						saw_enomem = true;
+					goto next;
+				}
 				/* A codec that clamps the size (say 8K to
 				 * 4096) does not end the search. */
 				ok = ioctl(fd, VIDIOC_S_FMT, &format) == 0 &&
@@ -976,8 +985,16 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 				out.fmt.pix.pixelformat = drv->decoders[n].pixelformats[c];
 			if (ioctl(fd, VIDIOC_S_FMT, &out) < 0)
 				continue;
-			probe_set_bit_depth(fd, drv->decoders[n].pixelformats[c],
-					    pixelformat, width, height);
+			/* Same here: an unknown size cannot be the maximum. */
+			int depth = probe_set_bit_depth(fd,
+							drv->decoders[n].pixelformats[c],
+							pixelformat, width, height);
+
+			if (depth < 0) {
+				if (depth == -ENOMEM)
+					saw_enomem = true;
+				goto next;
+			}
 			if (ioctl(fd, VIDIOC_S_FMT, &candidate) < 0)
 				continue;
 			if (v4l2r_format_pixelformat(&candidate) != pixelformat ||
@@ -1080,6 +1097,11 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
  * decoder node. The early export selection is not run again: it could pick
  * another layout than the queue has (say AX03 after a transient probe left
  * the first surface and the queue on P010), which the bind then refuses.
+ * Like an early backing, it reserves per plane the largest sizeimage any
+ * codec of that node asks for with this layout, so the surface still binds
+ * a later context of another codec. A surface created with an explicit
+ * pixel format that the queue does not produce is refused with
+ * VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT.
  */
 VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 					     struct v4l2r_surface *surface)
@@ -1093,11 +1115,25 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 	struct v4l2_format out = ctx->output_format;
 	struct v4l2_format format = { .type = capture->type };
 	struct v4l2_format allocation;
+	uint32_t reserve[VIDEO_MAX_PLANES] = {0};
 	bool saw_enomem = false;
-	int fd;
+	int fd = -1;
 
 	if (!ctx->decoder || !nb_planes || nb_planes > VIDEO_MAX_PLANES)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	/* Keep the format the client asked for: an Interchange queue holds
+	 * the twin of its linear format (AX12 of NV12, AX03 of P010). */
+	if (surface->fourcc == VA_FOURCC_NV12 &&
+	    pixelformat != V4L2_PIX_FMT_NV12 &&
+	    pixelformat != V4L2_PIX_FMT_APPLE_AX12)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	if (surface->fourcc == VA_FOURCC_P010 &&
+#if HAVE_V4L2_PIX_FMT_P010
+	    pixelformat != V4L2_PIX_FMT_P010 &&
+#endif
+	    pixelformat != V4L2_PIX_FMT_APPLE_AX03)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 	if (mplane) {
 		format.fmt.pix_mp.width = capture->fmt.pix_mp.width;
@@ -1120,6 +1156,51 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 	if (fd < 0)
 		goto fail;
 
+	/* Every other codec of the node that produces this exact layout at
+	 * the context's size: the largest sizeimage per plane, as for an
+	 * early backing. A failed bit-depth probe leaves that size unknown
+	 * (8-bit storage), so the allocation is refused. */
+	for (unsigned int c = 0; c < ctx->decoder->nb_pixelformats; c++) {
+		uint32_t other = ctx->decoder->pixelformats[c];
+		struct v4l2_format other_out = ctx->output_format;
+		struct v4l2_format candidate = format;
+		int ret;
+
+		if (other == coded)
+			continue;
+		if (mplane)
+			other_out.fmt.pix_mp.pixelformat = other;
+		else
+			other_out.fmt.pix.pixelformat = other;
+		if (probe_ioctl(fd, VIDIOC_S_FMT, &other_out) < 0)
+			continue;
+		ret = probe_set_bit_depth(fd, other, pixelformat,
+					  v4l2r_format_width(&ctx->output_format),
+					  v4l2r_format_height(&ctx->output_format));
+		if (ret < 0) {
+			if (ret == -ENOMEM)
+				saw_enomem = true;
+			goto fail;
+		}
+		if (probe_ioctl(fd, VIDIOC_S_FMT, &candidate) < 0)
+			continue;
+		if (v4l2r_format_pixelformat(&candidate) != pixelformat ||
+		    v4l2r_format_width(&candidate) != v4l2r_format_width(capture) ||
+		    v4l2r_format_height(&candidate) != v4l2r_format_height(capture) ||
+		    v4l2r_format_bytesperline(&candidate) !=
+			    v4l2r_format_bytesperline(capture) ||
+		    (mplane && candidate.fmt.pix_mp.num_planes != nb_planes))
+			continue;
+		for (unsigned int i = 0; i < nb_planes; i++) {
+			uint32_t size = mplane ?
+				candidate.fmt.pix_mp.plane_fmt[i].sizeimage :
+				candidate.fmt.pix.sizeimage;
+
+			if (size > reserve[i])
+				reserve[i] = size;
+		}
+	}
+
 	/* The coded format and size of the context, the bit depth the CAPTURE
 	 * format implies, then the CAPTURE format itself; the device must
 	 * report exactly the layout of the context. The sizes below are at
@@ -1139,16 +1220,20 @@ VAStatus v4l2r_surface_alloc_capture_backing(struct v4l2r_context *ctx,
 	    (mplane && format.fmt.pix_mp.num_planes != nb_planes))
 		goto fail;
 
-	/* At least what the context's queue requires of every buffer. */
+	/* At least what the context's queue requires of every buffer, and
+	 * what the other codecs above reserve. */
 	allocation = format;
 	for (unsigned int i = 0; i < nb_planes; i++) {
 		if (mplane) {
-			if (capture->fmt.pix_mp.plane_fmt[i].sizeimage >
-			    allocation.fmt.pix_mp.plane_fmt[i].sizeimage)
-				allocation.fmt.pix_mp.plane_fmt[i].sizeimage =
-					capture->fmt.pix_mp.plane_fmt[i].sizeimage;
-		} else if (capture->fmt.pix.sizeimage > allocation.fmt.pix.sizeimage) {
-			allocation.fmt.pix.sizeimage = capture->fmt.pix.sizeimage;
+			if (capture->fmt.pix_mp.plane_fmt[i].sizeimage > reserve[i])
+				reserve[i] = capture->fmt.pix_mp.plane_fmt[i].sizeimage;
+			if (reserve[i] > allocation.fmt.pix_mp.plane_fmt[i].sizeimage)
+				allocation.fmt.pix_mp.plane_fmt[i].sizeimage = reserve[i];
+		} else {
+			if (capture->fmt.pix.sizeimage > reserve[i])
+				reserve[i] = capture->fmt.pix.sizeimage;
+			if (reserve[i] > allocation.fmt.pix.sizeimage)
+				allocation.fmt.pix.sizeimage = reserve[i];
 		}
 	}
 
