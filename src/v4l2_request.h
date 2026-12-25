@@ -504,6 +504,8 @@ struct v4l2r_buffer {
 
 struct v4l2r_image {
 	VAImage image;
+	uint64_t generation;		/* never reused, unlike the id */
+	bool in_use;			/* Get/PutImage copy, under drv->mutex */
 	/* Non-NULL only for DeriveImage, held live through surface->image_refs. */
 	struct v4l2r_surface *source;
 };
@@ -869,7 +871,7 @@ struct v4l2r_driver {
 	struct v4l2r_handles buffers;
 	struct v4l2r_handles images;
 	pthread_mutex_t mutex;
-	/* Of the newest surface. Protected by mutex. */
+	/* Of the newest surface or image. Protected by mutex. */
 	uint64_t generation;
 	/* Serialize context/surface entrypoints against context teardown. */
 	pthread_mutex_t api_mutex;
@@ -1063,6 +1065,12 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 
 /* Block until the CAPTURE buffer of the surface has been dequeued. */
 VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index);
+
+/* The same for the decode into a surface, submitting it first if the codec holds
+ * it back. Drops api_mutex while it sleeps, so that other threads keep feeding
+ * the decoder: call it before looking up any object. Returns only a failed
+ * submission, v4l2r_surface_ready() reports the other errors. */
+VAStatus v4l2r_wait_decode(struct v4l2r_driver *drv, VASurfaceID id);
 
 /* Block until a reader of the dma-buf a client holds is ordered after the
  * decode just queued into it: by the kernel's write fence if @fence_ok, or by

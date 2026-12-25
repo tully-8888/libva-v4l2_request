@@ -1500,6 +1500,49 @@ static void test_zero_copy_fgs_sync(void)
 	printf("av1-fgs: zero-copy-fgs-sync ok\n");
 }
 
+/* A call that is refused leaves a held back frame alone. */
+static void test_held_back_bad_arguments(void)
+{
+	struct VADriverVTable table = {0};
+	VAImageFormat format = { .fourcc = VA_FOURCC_NV12 };
+	VADRMPRIMESurfaceDescriptor desc;
+	VAImage image;
+
+	setup_ctx(false, false);
+	ctx->av1_submit_at_end = false;
+	v4l2r_lock_surface_api(&table);
+	VASurfaceID id = alloc_bound_surface();
+	assert(v4l2r_CreateImage(&va, &format, TEST_W, TEST_H, &image) == VA_STATUS_SUCCESS);
+	VADecPictureParameterBufferAV1 pic = make_key_pic(id, VA_INVALID_SURFACE, false);
+	assert(table.vaBeginPicture(&va, ctx_id, id) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(table.vaEndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	assert(!ctx->submitted);
+
+	assert(table.vaExportSurfaceHandle(&va, id, VA_SURFACE_ATTRIB_MEM_TYPE_VA, 0,
+		&desc) == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+	assert(table.vaExportSurfaceHandle(&va, id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+		0, NULL) == VA_STATUS_ERROR_INVALID_PARAMETER);
+	assert(table.vaDeriveImage(&va, id, NULL) == VA_STATUS_ERROR_INVALID_PARAMETER);
+	assert(table.vaGetImage(&va, id, 0, 0, TEST_W, TEST_H, VA_INVALID_ID) ==
+	       VA_STATUS_ERROR_INVALID_IMAGE);
+	assert(table.vaGetImage(&va, id, 1, 0, TEST_W, TEST_H, image.image_id) ==
+	       VA_STATUS_ERROR_OPERATION_FAILED);
+	assert(table.vaGetImage(&va, id, 0, 0, 0, TEST_H, image.image_id) ==
+	       VA_STATUS_ERROR_INVALID_PARAMETER);
+	assert(table.vaGetImage(&va, id, 0, 0, TEST_W, TEST_H + 1, image.image_id) ==
+	       VA_STATUS_ERROR_OPERATION_FAILED);
+	assert(table.vaPutImage(&va, id, image.image_id, 0, 0, TEST_W, TEST_H + 1,
+				0, 0, TEST_W, TEST_H + 1) == VA_STATUS_ERROR_OPERATION_FAILED);
+	assert(!ctx->submitted && !dec_dqbuf_cap_calls);
+
+	/* It is still there for a call that needs it. */
+	assert(table.vaSyncSurface(&va, id) == VA_STATUS_SUCCESS);
+	assert(ctx->submitted == 1 && dec_dqbuf_cap_calls == 1);
+	assert(v4l2r_DestroyImage(&va, image.image_id) == VA_STATUS_SUCCESS);
+	teardown_ctx();
+}
+
 int main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
@@ -1526,6 +1569,8 @@ int main(int argc, char **argv)
 		test_split_two_targets(false, true, false, false);
 		test_split_two_targets(true, true, false, false);
 	}
+	if (!strcmp(which, "all") || !strcmp(which, "held-back-bad-arguments"))
+		test_held_back_bad_arguments();
 	if (!strcmp(which, "all") || !strcmp(which, "rebind-pending-display"))
 		test_rebind_pending_display();
 	if (strcmp(which, "all") == 0 ||

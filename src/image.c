@@ -98,6 +98,8 @@ VAStatus v4l2r_CreateImage(VADriverContextP va_ctx, VAImageFormat *format,
 	pthread_mutex_lock(&drv->mutex);
 	image_id = v4l2r_handles_alloc(&drv->images, sizeof(*image_object));
 	image_object = V4L2R_IMAGE(drv, image_id);
+	if (image_object)
+		image_object->generation = ++drv->generation;
 	pthread_mutex_unlock(&drv->mutex);
 	if (!image_object)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -127,8 +129,10 @@ VAStatus v4l2r_CreateImage(VADriverContextP va_ctx, VAImageFormat *format,
 		goto fail;
 
 	image->buf = buffer_id;
+	pthread_mutex_lock(&drv->mutex);
 	image_object->image = *image;
-	V4L2R_BUFFER_GET(drv, buffer_id)->image_owned = true;
+	V4L2R_BUFFER(drv, buffer_id)->image_owned = true;
+	pthread_mutex_unlock(&drv->mutex);
 
 	return VA_STATUS_SUCCESS;
 
@@ -222,6 +226,7 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 			v4l2r_surface_drop_derive_probe(drv, surface);
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
+	image_object->generation = ++drv->generation;
 
 	buffer_id = v4l2r_handles_alloc(&drv->buffers, sizeof(*buffer));
 	buffer = V4L2R_BUFFER(drv, buffer_id);
@@ -294,8 +299,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	buffer->image_owned = true;
 
 	image->buf = buffer_id;
-	image_object->image = *image;
 	pthread_mutex_lock(&drv->mutex);
+	image_object->image = *image;
 	image_object->source = surface;
 	buffer->derived_surface = surface;
 	surface->image_refs++;
@@ -316,6 +321,10 @@ VAStatus v4l2r_DestroyImage(VADriverContextP va_ctx, VAImageID image_id)
 	if (!image_object) {
 		pthread_mutex_unlock(&drv->mutex);
 		return VA_STATUS_ERROR_INVALID_IMAGE;
+	}
+	if (image_object->in_use) {
+		pthread_mutex_unlock(&drv->mutex);
+		return VA_STATUS_ERROR_SURFACE_BUSY;
 	}
 	buffer_id = image_object->image.buf;
 	if (image_object->source)
@@ -424,8 +433,10 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 
 	image = &image_object->image;
 
-	if (x != 0 || y != 0)
+	if (x != 0 || y != 0 || width > image->width || height > image->height)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+	if (!width || !height)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	/* Wait out any held-back decode and pending conversion first. */
 	status = v4l2r_surface_ready(surface);
@@ -461,10 +472,7 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		goto out;
 	}
 
-	/* Bound the copy by both the surface view and the destination image so
-	 * a region larger than the image cannot overrun its buffer. */
-	if (width > view.width || height > view.height ||
-	    width > image->width || height > image->height) {
+	if (width > view.width || height > view.height) {
 		status = VA_STATUS_ERROR_OPERATION_FAILED;
 		goto out;
 	}
@@ -510,8 +518,11 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 
 	/* Plain full-frame uploads only: no offsets, no scaling. */
 	if (src_x != 0 || src_y != 0 || dest_x != 0 || dest_y != 0 ||
-	    src_width != dest_width || src_height != dest_height)
+	    src_width != dest_width || src_height != dest_height ||
+	    width > image->width || height > image->height)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
+	if (!width || !height)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	/* A held-back decode into this surface (or a conversion still in
 	 * flight) would overwrite the upload; wait them out. */
@@ -538,10 +549,7 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	if (image->format.fourcc != view.info->va_fourcc)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
-	/* Bound the copy by both the surface view and the source image so an
-	 * upload region larger than the image cannot overrun its buffer. */
-	if (width > view.width || height > view.height ||
-	    width > image->width || height > image->height)
+	if (width > view.width || height > view.height)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	buffer = V4L2R_BUFFER_GET(drv, image->buf);

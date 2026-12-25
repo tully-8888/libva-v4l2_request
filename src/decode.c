@@ -440,16 +440,19 @@ static bool capture_fence_pending(const struct v4l2r_capture_buffer *capture)
 	return capture->nb_planes > 0;
 }
 
-/* Is frame @seq still being decoded? */
-static bool frame_pending(const struct v4l2r_context *ctx, uint64_t seq)
+/* Is CAPTURE buffer @index still queued with frame @seq or an earlier one? */
+static bool frame_pending(const struct v4l2r_context *ctx, int index,
+			  uint64_t seq)
 {
-	return !ctx->failed && ctx->completed < seq;
+	return !ctx->failed && ctx->completed < seq &&
+	       (ctx->queued_capture & (UINT64_C(1) << index));
 }
 
 /*
- * Wait until frame @seq, queued with CAPTURE buffer @index, is finished, or
- * fenced if @fence_ok. Other calls may use the display during the sleeps, and
- * even destroy the context, which finishes its decodes first: returns NULL then.
+ * Wait until frame @seq, or an earlier one queued with CAPTURE buffer @index, is
+ * finished, or fenced if @fence_ok. Other calls may use the display during the
+ * sleeps: they may take the finished frame out of the queue, and even destroy
+ * the context, which finishes its decodes first: returns NULL then.
  */
 static struct v4l2r_context *wait_capture_unlocked(struct v4l2r_context *ctx,
 						   int index, uint64_t seq,
@@ -473,14 +476,14 @@ static struct v4l2r_context *wait_capture_unlocked(struct v4l2r_context *ctx,
 		int ret = 0, poll_errno;
 
 		pthread_mutex_lock(&ctx->mutex);
-		if (frame_pending(ctx, seq))
+		if (frame_pending(ctx, index, seq))
 			ret = dequeue_completed_buffers(ctx,
 							ctx->capture_format.type);
-		if (!ret && frame_pending(ctx, seq))
+		if (!ret && frame_pending(ctx, index, seq))
 			ret = error;
 		if (ret < 0)
 			capture_wait_fail(ctx, index, ret);
-		pending = frame_pending(ctx, seq);
+		pending = frame_pending(ctx, index, seq);
 		pthread_mutex_unlock(&ctx->mutex);
 		if (!pending)
 			break;
@@ -515,6 +518,32 @@ static struct v4l2r_context *wait_capture_unlocked(struct v4l2r_context *ctx,
 		    fenced ? "fenced" : "finished",
 		    (v4l2r_now_ns() - start) / 1e6);
 	return ctx;
+}
+
+VAStatus v4l2r_wait_decode(struct v4l2r_driver *drv, VASurfaceID id)
+{
+	struct v4l2r_surface *surface = V4L2R_SURFACE_GET(drv, id);
+	struct v4l2r_context *ctx = surface ? surface->ctx : NULL;
+	VAStatus status;
+	int index;
+
+	/* The entrypoint reports a picture that is still open as busy. Its
+	 * CAPTURE buffer can be queued already, and only the client can finish
+	 * it. */
+	if (!ctx || (ctx->in_picture && (ctx->pic.target == surface ||
+					 ctx->pic.display_target == surface)))
+		return VA_STATUS_SUCCESS;
+
+	/* A frame the codec holds back is not queued yet. */
+	status = v4l2r_flush_surface(surface);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	/* Frames finish in order. Ignore what is queued from now on. */
+	index = surface->capture_index;
+	if (index >= 0 && (ctx->queued_capture & (UINT64_C(1) << index)))
+		wait_capture_unlocked(ctx, index, ctx->submitted, false);
+	return VA_STATUS_SUCCESS;
 }
 
 /*

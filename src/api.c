@@ -10,13 +10,11 @@
  * exactly the time this entrypoint spends executing driver code under
  * api_mutex — what an unlocked entrypoint can genuinely overlap with.
  */
+#include <va/va_drmcommon.h>
+
 #include "v4l2_request.h"
 
-/* @pre runs first under api_mutex, before the entrypoint looks up any
- * object: collecting a queued encode frame drops api_mutex, so it must
- * not happen while a looked-up pointer is held. A failed @pre is the
- * entrypoint's result. */
-#define LOCKED_PRE(name, params, args, pre) \
+#define LOCKED_CALL(name, params, pre, call) \
 static VAStatus locked_##name params \
 { \
 	struct v4l2r_driver *drv = v4l2r_driver(va); \
@@ -28,20 +26,122 @@ static VAStatus locked_##name params \
 		v4l2r_overlap_locked_enter(); \
 	result = (pre); \
 	if (result == VA_STATUS_SUCCESS) \
-		result = v4l2r_##name args; \
+		result = (call); \
 	if (overlap) \
 		v4l2r_overlap_locked_exit(); \
 	pthread_mutex_unlock(&drv->api_mutex); \
 	return result; \
 }
 
+#define LOCKED_PRE(name, params, args, pre) \
+	LOCKED_CALL(name, params, pre, v4l2r_##name args)
+
 #define LOCKED(name, params, args) \
 	LOCKED_PRE(name, params, args, VA_STATUS_SUCCESS)
 
-/* Wait for any queued encode reading the surface; its result belongs to
- * the coded buffer, and the surface is usable either way. */
-#define ENC_READERS(id) \
-	((void)v4l2r_enc_sync_surfaces(drv, &(id), 1), VA_STATUS_SUCCESS)
+/* Both waits can drop api_mutex. An ID may have been reused when we get
+ * it back. Never wait on or return a frame of the replacement surface. */
+static VAStatus wait_surface(struct v4l2r_driver *drv, VASurfaceID id,
+			     bool decode, bool report_encode)
+{
+	const struct v4l2r_surface *surface = V4L2R_SURFACE_GET(drv, id);
+	VAStatus status;
+
+	if (!surface)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	uint64_t generation = surface->generation;
+	if (decode) {
+		status = v4l2r_wait_decode(drv, id);
+		surface = V4L2R_SURFACE_GET(drv, id);
+		if (!surface || surface->generation != generation)
+			return VA_STATUS_ERROR_INVALID_SURFACE;
+		if (status != VA_STATUS_SUCCESS)
+			return status;
+	}
+
+	status = v4l2r_enc_sync_surfaces(drv, &id, 1);
+	surface = V4L2R_SURFACE_GET(drv, id);
+	if (!surface || surface->generation != generation)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	/* Only SyncSurface reports a failed encode to the caller. */
+	return report_encode ? status : VA_STATUS_SUCCESS;
+}
+
+/* Refuse what the entrypoint would refuse without looking at the frame first: a
+ * call that fails must not submit a frame the codec holds back, or wait. */
+static VAStatus exportable(struct v4l2r_driver *drv, VASurfaceID surface,
+			   uint32_t type, const void *desc)
+{
+	if (!desc)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	if (type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+		return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+	return wait_surface(drv, surface, true, false);
+}
+
+static VAStatus derivable(struct v4l2r_driver *drv, VASurfaceID surface,
+			  const VAImage *image)
+{
+	if (!image)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	return wait_surface(drv, surface, true, false);
+}
+
+/* DestroyImage runs independently of api_mutex. Allow it during waits,
+ * then check and pin the original image under the same lock for the copy. */
+static VAStatus transfer_image(VADriverContextP va, VASurfaceID surface_id,
+			       VAImageID image_id, unsigned int width,
+			       unsigned int height, bool upload, bool valid_region)
+{
+	struct v4l2r_driver *drv = v4l2r_driver(va);
+	const struct v4l2r_surface *surface;
+	struct v4l2r_image *image;
+	VAStatus status = VA_STATUS_SUCCESS;
+	uint64_t generation = 0;
+
+	pthread_mutex_lock(&drv->mutex);
+	surface = V4L2R_SURFACE(drv, surface_id);
+	image = V4L2R_IMAGE(drv, image_id);
+	if (!surface)
+		status = VA_STATUS_ERROR_INVALID_SURFACE;
+	else if (!image)
+		status = VA_STATUS_ERROR_INVALID_IMAGE;
+	else if (image->source == surface)
+		status = VA_STATUS_ERROR_SURFACE_BUSY;
+	else if (!valid_region || width > image->image.width || height > image->image.height)
+		status = VA_STATUS_ERROR_OPERATION_FAILED;
+	else if (!width || !height)
+		status = VA_STATUS_ERROR_INVALID_PARAMETER;
+	else
+		generation = image->generation;
+	pthread_mutex_unlock(&drv->mutex);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	status = wait_surface(drv, surface_id, !upload, false);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
+
+	pthread_mutex_lock(&drv->mutex);
+	image = V4L2R_IMAGE(drv, image_id);
+	if (!image || image->generation != generation) {
+		pthread_mutex_unlock(&drv->mutex);
+		return VA_STATUS_ERROR_INVALID_IMAGE;
+	}
+	image->in_use = true;
+	pthread_mutex_unlock(&drv->mutex);
+
+	if (upload)
+		status = v4l2r_PutImage(va, surface_id, image_id, 0, 0, width, height,
+					 0, 0, width, height);
+	else
+		status = v4l2r_GetImage(va, surface_id, 0, 0, width, height, image_id);
+
+	pthread_mutex_lock(&drv->mutex);
+	image->in_use = false;
+	pthread_mutex_unlock(&drv->mutex);
+	return status;
+}
 
 LOCKED(CreateContext, (VADriverContextP va, VAConfigID config, int w, int h,
     int flags, VASurfaceID *targets, int n, VAContextID *id),
@@ -54,26 +154,24 @@ LOCKED_PRE(BeginPicture, (VADriverContextP va, VAContextID id, VASurfaceID surfa
 LOCKED(RenderPicture, (VADriverContextP va, VAContextID id, VABufferID *buffers, int n),
     (va, id, buffers, n))
 LOCKED(EndPicture, (VADriverContextP va, VAContextID id), (va, id))
-/* A failed encode of the surface is reported to the client waiting for it,
- * as a failed decode is. */
 LOCKED_PRE(SyncSurface, (VADriverContextP va, VASurfaceID id), (va, id),
-    v4l2r_enc_sync_surfaces(drv, &id, 1))
+    wait_surface(drv, id, true, true))
 LOCKED_PRE(QuerySurfaceStatus, (VADriverContextP va, VASurfaceID id, VASurfaceStatus *status),
     (va, id, status),
-    ENC_READERS(id))
+    status ? wait_surface(drv, id, false, false) : VA_STATUS_ERROR_INVALID_PARAMETER)
 LOCKED_PRE(ExportSurfaceHandle, (VADriverContextP va, VASurfaceID id, uint32_t type,
     uint32_t flags, void *desc), (va, id, type, flags, desc),
-    ENC_READERS(id))
+    exportable(drv, id, type, desc))
 LOCKED_PRE(DeriveImage, (VADriverContextP va, VASurfaceID id, VAImage *image), (va, id, image),
-    ENC_READERS(id))
-LOCKED_PRE(GetImage, (VADriverContextP va, VASurfaceID id, int x, int y,
-    unsigned int w, unsigned int h, VAImageID image), (va, id, x, y, w, h, image),
-    ENC_READERS(id))
-LOCKED_PRE(PutImage, (VADriverContextP va, VASurfaceID id, VAImageID image,
+    derivable(drv, id, image))
+LOCKED_CALL(GetImage, (VADriverContextP va, VASurfaceID id, int x, int y,
+    unsigned int w, unsigned int h, VAImageID image), VA_STATUS_SUCCESS,
+    transfer_image(va, id, image, w, h, false, !x && !y))
+LOCKED_CALL(PutImage, (VADriverContextP va, VASurfaceID id, VAImageID image,
     int sx, int sy, unsigned int sw, unsigned int sh,
-    int dx, int dy, unsigned int dw, unsigned int dh),
-    (va, id, image, sx, sy, sw, sh, dx, dy, dw, dh),
-    ENC_READERS(id))
+    int dx, int dy, unsigned int dw, unsigned int dh), VA_STATUS_SUCCESS,
+    transfer_image(va, id, image, sw, sh, true,
+                   !sx && !sy && !dx && !dy && sw == dw && sh == dh))
 
 void v4l2r_lock_surface_api(struct VADriverVTable *vtable)
 {

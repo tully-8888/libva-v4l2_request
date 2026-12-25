@@ -69,6 +69,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -822,6 +823,16 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 
         model_retire(model_now());
         ready = output ? f->output_ready : f->capture_ready;
+        if (!ready && !output && model_gate_holds(slot)) {
+            /* vaSyncSurface sleeps without api_mutex and holds it only to
+             * dequeue, so that is the locked section to stretch. */
+            pthread_mutex_unlock(&model.mutex);
+            if (model_gate_sync_reader)
+                atomic_store(&model_gate_sync_waiting, true);
+            usleep(500);
+            errno = EAGAIN;
+            return -1;
+        }
         if (!ready) { errno = EAGAIN; goto einval; }
         n = (unsigned)__builtin_ctzll(ready);
         if (output) {
@@ -947,6 +958,41 @@ int __wrap___poll_chk(struct pollfd *fds, nfds_t count, int timeout, size_t size
 {
     assert(count <= size / sizeof(*fds));
     return __wrap_poll(fds, count, timeout);
+}
+
+/* A wait with api_mutex dropped: another thread may have destroyed the context
+ * and closed the fd by now. A gated fd is ready with nothing to dequeue, as in
+ * poll(). */
+int __wrap_ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+                 const sigset_t *mask)
+{
+    unsigned slot = (unsigned)(fds->fd - FD_BASE) % MODEL_FDS;
+    bool dead, ready;
+
+    assert(count == 1 && timeout && !mask);
+    pthread_mutex_lock(&model.mutex);
+    dead = !model.fds[slot].live || model.fds[slot].kind != FD_VIDEO;
+    model_retire(model_now());
+    ready = !dead && (model.fds[slot].capture_ready || model_gate_holds(slot));
+    if (!dead && !ready) {
+        uint64_t next = model_next_deadline();
+        uint64_t end = model_now() + (uint64_t)timeout->tv_nsec;
+
+        atomic_store_explicit(&model_clock, next && next < end ? next : end,
+                              memory_order_relaxed);
+        model_retire(model_now());
+        ready = model.fds[slot].capture_ready;
+    }
+    fds->revents = dead ? POLLNVAL : ready ? POLLIN : 0;
+    pthread_mutex_unlock(&model.mutex);
+    return fds->revents != 0;
+}
+
+int __wrap___ppoll_chk(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+                       const sigset_t *mask, size_t size)
+{
+    assert(count <= size / sizeof(*fds));
+    return __wrap_ppoll(fds, count, timeout, mask);
 }
 
 int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)

@@ -64,7 +64,8 @@ regression = executable('regression', 'regression.c', driver_sources,
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
   link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
-              '-Wl,--wrap=ppoll', '-Wl,--wrap=__ppoll_chk'])
+              '-Wl,--wrap=ppoll', '-Wl,--wrap=__ppoll_chk',
+              '-Wl,--wrap=pthread_cond_wait'])
 regression_cases = ['decode-error', 'submission-error', 'export-error', 'reuse-timeout', 'reader-timeout',
                     'refwait-timeout', 'export-timeout', 'flush-error',
                     'image-dimensions', 'odd-image-copy', 'buffer-zero',
@@ -76,7 +77,10 @@ regression_cases = ['decode-error', 'submission-error', 'export-error', 'reuse-t
                     'client-held-fence', 'client-held-destroy',
                     'client-held-slices', 'client-held-capture',
                     'client-held-poll-error', 'client-held-timeout', 'client-held-convert',
-                    'client-held-replaced', 'convert-destroy']
+                    'client-held-replaced', 'convert-destroy',
+                    'sync-unlocked', 'sync-unlocked-error',
+                    'sync-open-picture', 'sync-held-back',
+                    'sync-replaced', 'encode-replaced', 'image-transfer']
 # image-bounds needs the P010 capture format from Linux 6.0 UAPI headers.
 if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1
   regression_cases += 'image-bounds'
@@ -175,6 +179,7 @@ concurrent_stress = executable('concurrent-stress', 'concurrent-stress.c', drive
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
   link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
+              '-Wl,--wrap=ppoll', '-Wl,--wrap=__ppoll_chk',
               '-Wl,--wrap=open', '-Wl,--wrap=close', '-Wl,--wrap=dup',
               '-Wl,--wrap=fcntl', '-Wl,--wrap=mmap', '-Wl,--wrap=munmap',
               '-Wl,--wrap=open64', '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
@@ -489,6 +494,7 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
                   'imported-invalid-modifier', 'rebind-pending-display',
                   'split-clean-display', 'split-two-targets', 'split-client-held',
                   'exported-capture', 'cancel-scaler', 'split-both-held', 'split-decode-error',
+                  'held-back-bad-arguments',
                   'interchange-display', 'interchange-cpu-copy',
                   'interchange-cpu-copy-probe', 'zero-copy-fgs-sync']
     test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15,
