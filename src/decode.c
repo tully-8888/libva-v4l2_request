@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
@@ -141,15 +142,19 @@ int v4l2r_poll_one(int fd, short events, int timeout_ms)
 
 /* The caller holds ctx->mutex (or exclusive teardown ownership). A failed
  * queue cannot be repaired by pretending its buffers completed. Retain the
- * first surface error, stop new submissions and leave cancellation to close. */
+ * first surface error and cancel outstanding writes without counting them as
+ * successful completions. */
 void v4l2r_context_fail(struct v4l2r_context *ctx)
 {
 	ctx->failed = true;
 	for (unsigned int i = 0; i < ctx->nb_captures; i++) {
 		struct v4l2r_surface *s = ctx->captures[i].surface;
-		if (s && ((ctx->queued_capture & (UINT64_C(1) << i)) ||
-			  s->convert_pending) && s->decode_status == VA_STATUS_SUCCESS)
+		if (!s || (!(ctx->queued_capture & (UINT64_C(1) << i)) &&
+			   !s->convert_pending))
+			continue;
+		if (s->decode_status == VA_STATUS_SUCCESS)
 			s->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
+		s->status = VASurfaceReady;
 	}
 	if (ctx->pic.target && ctx->pic.target->decode_status == VA_STATUS_SUCCESS)
 		ctx->pic.target->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
@@ -157,6 +162,8 @@ void v4l2r_context_fail(struct v4l2r_context *ctx)
 	    ctx->pic.display_target->decode_status == VA_STATUS_SUCCESS)
 		ctx->pic.display_target->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
 	v4l2r_fgs_fail_locked(ctx);
+	if (ctx->queued_capture)
+		v4l2r_context_stop(ctx);
 }
 
 /* --- queue/dequeue primitives, ctx->mutex must be held --- */
@@ -366,6 +373,25 @@ static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
 	return 0;
 }
 
+/*
+ * A wait for this CAPTURE buffer failed. The drain may have completed the
+ * target before a later dequeue failed. Retain the error returned by this sync
+ * even after its queued bit has cleared; unrelated completed frames remain
+ * readable.
+ */
+static void capture_wait_fail(struct v4l2r_context *ctx, int capture_index,
+			      int ret)
+{
+	struct v4l2r_surface *surface = ctx->captures[capture_index].surface;
+
+	v4l2r_context_fail(ctx);
+	if (surface && surface->decode_status == VA_STATUS_SUCCESS)
+		surface->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
+	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
+		   v4l2r_diag_errno_category(ret), "capture-wait", ret,
+		   "failed waiting on CAPTURE buffer %d", capture_index);
+}
+
 VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index)
 {
 	int ret;
@@ -377,26 +403,11 @@ VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index)
 	ret = ctx->failed ?
 		(ctx->queued_capture & (UINT64_C(1) << capture_index) ? -EIO : 0) :
 		wait_on_capture_locked(ctx, capture_index);
-	if (ret < 0) {
-		v4l2r_context_fail(ctx);
-		/* The drain may have completed this target before a later
-		 * dequeue failed. Retain the error returned by this sync even
-		 * after its queued bit has cleared; unrelated completed frames
-		 * remain readable. */
-		struct v4l2r_surface *surface = ctx->captures[capture_index].surface;
-		if (surface && surface->decode_status == VA_STATUS_SUCCESS)
-			surface->decode_status = VA_STATUS_ERROR_OPERATION_FAILED;
-	}
+	if (ret < 0)
+		capture_wait_fail(ctx, capture_index, ret);
 	pthread_mutex_unlock(&ctx->mutex);
 
-	if (ret < 0) {
-		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
-			   v4l2r_diag_errno_category(ret), "capture-wait", ret,
-			   "failed waiting on CAPTURE buffer %d", capture_index);
-		return VA_STATUS_ERROR_OPERATION_FAILED;
-	}
-
-	return VA_STATUS_SUCCESS;
+	return ret < 0 ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
 }
 
 void v4l2r_reap_capture(struct v4l2r_context *ctx)
@@ -406,6 +417,152 @@ void v4l2r_reap_capture(struct v4l2r_context *ctx)
 	    dequeue_completed_buffers(ctx, ctx->capture_format.type) < 0)
 		v4l2r_context_fail(ctx);
 	pthread_mutex_unlock(&ctx->mutex);
+}
+
+/*
+ * Has the kernel put the queued decode's write fence on every plane's dma-buf?
+ * POLLIN on a dma-buf waits for its write fences, so a plane that is not
+ * readable has one pending. capture_wait_readers() saw all older fences signal
+ * before this decode was queued.
+ */
+static bool capture_fence_pending(const struct v4l2r_capture_buffer *capture)
+{
+	for (unsigned int i = 0; i < capture->nb_planes; i++) {
+		struct pollfd pollfd = {
+			.fd = capture->dmabuf_fd[i],
+			.events = POLLIN,
+		};
+
+		if (pollfd.fd < 0 || poll(&pollfd, 1, 0) != 0)
+			return false;
+	}
+
+	return capture->nb_planes > 0;
+}
+
+/* Is frame @seq still being decoded? */
+static bool frame_pending(const struct v4l2r_context *ctx, uint64_t seq)
+{
+	return !ctx->failed && ctx->completed < seq;
+}
+
+/*
+ * Wait until frame @seq, queued with CAPTURE buffer @index, is finished, or
+ * fenced if @fence_ok. Other calls may use the display during the sleeps, and
+ * even destroy the context, which finishes its decodes first: returns NULL then.
+ */
+static struct v4l2r_context *wait_capture_unlocked(struct v4l2r_context *ctx,
+						   int index, uint64_t seq,
+						   bool fence_ok)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	const VAContextID id = ctx->id;
+	const uint32_t serial = ctx->diag_serial;
+	const uint64_t start = v4l2r_now_ns();
+	/* A finished frame ends a nap early, a fence does not. */
+	struct timespec nap = { .tv_nsec = fence_ok ? 100000 : 3200000 };
+	bool fenced = false;
+	int error = 0;
+
+	for (;;) {
+		struct pollfd pollfd = {
+			.fd = ctx->video_fd,
+			.events = POLLIN,
+		};
+		bool pending, overlap;
+		int ret = 0, poll_errno;
+
+		pthread_mutex_lock(&ctx->mutex);
+		if (frame_pending(ctx, seq))
+			ret = dequeue_completed_buffers(ctx,
+							ctx->capture_format.type);
+		if (!ret && frame_pending(ctx, seq))
+			ret = error;
+		if (ret < 0)
+			capture_wait_fail(ctx, index, ret);
+		pending = frame_pending(ctx, seq);
+		pthread_mutex_unlock(&ctx->mutex);
+		if (!pending)
+			break;
+
+		fenced = fence_ok && !ctx->conv &&
+			 capture_fence_pending(&ctx->captures[index]);
+		if (fenced)
+			break;
+
+		overlap = v4l2r_api_unlock_blocking(drv);
+		ret = ppoll(&pollfd, 1, &nap, NULL);
+		poll_errno = errno;
+		v4l2r_api_relock_blocking(drv, overlap);
+
+		ctx = V4L2R_CONTEXT_GET(drv, id);
+		if (!ctx || ctx->diag_serial != serial)
+			return NULL;
+
+		if (ret < 0 && poll_errno != EINTR)
+			error = -poll_errno;
+		else if (ret > 0 && pollfd.revents != POLLIN)
+			error = -EPIPE;
+		else if (v4l2r_now_ns() - start >=
+			 (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000)
+			error = -ETIMEDOUT;
+		if (nap.tv_nsec < 3200000)
+			nap.tv_nsec *= 2;
+	}
+
+	v4l2r_trace("unlocked wait (surface 0x%08x buf #%d): %s after %.2f ms\n",
+		    capture_surface_id(ctx, index), index,
+		    fenced ? "fenced" : "finished",
+		    (v4l2r_now_ns() - start) / 1e6);
+	return ctx;
+}
+
+/*
+ * Some clients read a surface without vaSyncSurface(). Chromium exports each
+ * surface once (or imports its own buffers), and shows every later frame
+ * straight from that memory: vaEndPicture() is the last call before the read.
+ *
+ * With a kernel that puts the decode's write fence on the dma-buf, the reader
+ * waits for that fence and decoding stays pipelined. The kernel may attach it
+ * only after MEDIA_REQUEST_IOC_QUEUE returned, and nothing reports that, so
+ * look again at growing intervals until the fence is there. Without such a
+ * kernel, or behind a format converter, that ends when the frame is finished.
+ * So it does without @fence_ok: a frame split into several requests can have
+ * the fence of an earlier slice, which signals before the last one is decoded.
+ *
+ * Errors stay on the surface, where vaSyncSurface() reports them.
+ */
+void v4l2r_sync_client_held(struct v4l2r_context *ctx,
+			    struct v4l2r_surface *surface, bool fence_ok)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	const VASurfaceID id = surface->id;
+	const uint64_t generation = surface->generation;
+	const int index = surface->capture_index;
+
+	/* Not queued: already finished (a shadow or film grain copy waited for
+	 * it), or the codec holds the frame back until the next one. The fence
+	 * of the CAPTURE buffer does not cover a copy of it for the client. */
+	if (index >= 0 && (ctx->queued_capture & (UINT64_C(1) << index)))
+		ctx = wait_capture_unlocked(ctx, index, ctx->submitted,
+					    fence_ok && !surface->fgs_pending);
+	if (!ctx)
+		return;
+
+	/* Another surface can have the same ID by now. */
+	surface = V4L2R_SURFACE_GET(drv, id);
+	if (!surface || surface->generation != generation || surface->ctx != ctx)
+		return;
+
+	if (surface->fgs_pending)
+		(void)v4l2r_fgs_wait(surface);
+
+	/* The converter can be writing a frame whose wait failed. Keep that
+	 * error, but let the converter finish. */
+	if (surface->decode_status == VA_STATUS_SUCCESS)
+		surface->decode_status = v4l2r_convert_wait(surface);
+	else
+		v4l2r_convert_drain_surface(ctx, surface);
 }
 
 static int wait_completed_locked(struct v4l2r_context *ctx, uint64_t target)
@@ -437,7 +594,7 @@ VAStatus v4l2r_wait_completed(struct v4l2r_context *ctx, uint64_t target)
 {
 	int ret;
 
-	if (!ctx->streaming || ctx->completed >= target)
+	if ((!ctx->streaming && !ctx->failed) || ctx->completed >= target)
 		return VA_STATUS_SUCCESS;
 
 	pthread_mutex_lock(&ctx->mutex);
@@ -580,7 +737,7 @@ VAStatus v4l2r_append_output(struct v4l2r_context *ctx, const void *data,
 	struct v4l2r_output_buffer *output = ctx->pic.output;
 	size_t needed;
 
-	if (!output)
+	if (!output || ctx->failed)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	if (size > UINT32_MAX - V4L2R_BITSTREAM_PADDING ||
@@ -713,6 +870,7 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 	}
 
 	ctx->queued_request |= 1u << output->index;
+	ctx->pic.requests++;
 	target->status = VASurfaceRendering;
 
 	pthread_mutex_unlock(&ctx->mutex);

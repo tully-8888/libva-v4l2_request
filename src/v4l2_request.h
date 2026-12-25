@@ -325,6 +325,7 @@ struct v4l2r_surface_backing {
 struct v4l2r_surface {
 	struct v4l2r_context *ctx;	/* context the surface is bound to */
 	VASurfaceID id;			/* own VA id, for logging/tracing */
+	uint64_t generation;		/* never reused, unlike the id */
 	unsigned int width;
 	unsigned int height;
 	unsigned int rt_format;
@@ -338,6 +339,10 @@ struct v4l2r_surface {
 	/* Derived images pin their source surface; protected by drv->mutex. */
 	unsigned int image_refs;
 	struct v4l2r_surface_backing *backing;
+	/* True once the CAPTURE buffer itself, without backing, was exported to
+	 * a client. Transferred to backing->exported at context teardown.
+	 * Protected by drv->mutex. */
+	bool capture_exported;
 	/* DMABUF decode of a client-imported backing the decoder cannot
 	 * write (another pitch, height or layout): the decoder writes this
 	 * buffer in the CAPTURE layout instead, which then also holds the
@@ -419,10 +424,16 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 			    struct v4l2r_frame_view *view);
 void v4l2r_surface_free_backing(struct v4l2r_surface *surface);
 void v4l2r_surface_free_shadow(struct v4l2r_surface *surface);
+/* Whether a client holds the surface's dma-buf (it exported or imported it),
+ * so it may read later frames from there without another VA call. */
+bool v4l2r_surface_client_held(struct v4l2r_driver *drv,
+			       struct v4l2r_surface *surface);
 void v4l2r_surface_clear_derive_probe(struct v4l2r_driver *drv,
 				      struct v4l2r_surface *surface);
 void v4l2r_surface_drop_derive_probe(struct v4l2r_driver *drv,
 				     struct v4l2r_surface *surface);
+bool v4l2r_av1_split_surface(const struct v4l2r_context *ctx,
+			      const struct v4l2r_surface *surface);
 bool v4l2r_backing_matches_format(const struct v4l2r_context *ctx,
 				  const struct v4l2_format *fmt,
 				  const struct v4l2r_surface_backing *backing);
@@ -463,6 +474,8 @@ struct v4l2r_picture {
 	 * as the codec resolves reference timestamps. Used to mark those
 	 * buffers as needed until this frame completes. */
 	uint64_t ref_mask;
+	/* Requests queued for this picture, one per slice in slice mode. */
+	unsigned int requests;
 };
 
 struct v4l2r_buffer {
@@ -856,6 +869,8 @@ struct v4l2r_driver {
 	struct v4l2r_handles buffers;
 	struct v4l2r_handles images;
 	pthread_mutex_t mutex;
+	/* Of the newest surface. Protected by mutex. */
+	uint64_t generation;
 	/* Serialize context/surface entrypoints against context teardown. */
 	pthread_mutex_t api_mutex;
 	/* Broadcast under api_mutex whenever an encode context's V4L2 I/O
@@ -882,6 +897,8 @@ struct v4l2r_driver {
 };
 
 void v4l2r_lock_surface_api(struct VADriverVTable *vtable);
+/* Drop api_mutex around a blocking wait inside a locked entrypoint. Another
+ * call may destroy any object meanwhile: look it up again afterwards. */
 bool v4l2r_api_unlock_blocking(struct v4l2r_driver *drv);
 void v4l2r_api_relock_blocking(struct v4l2r_driver *drv, bool overlap);
 void v4l2r_api_cond_wait(struct v4l2r_driver *drv, pthread_cond_t *cond);
@@ -1047,6 +1064,13 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 /* Block until the CAPTURE buffer of the surface has been dequeued. */
 VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index);
 
+/* Block until a reader of the dma-buf a client holds is ordered after the
+ * decode just queued into it: by the kernel's write fence if @fence_ok, or by
+ * waiting for the frame. Then wait for the converter's copy of it, if any.
+ * Drops api_mutex while it sleeps, so ctx and surface may be gone on return. */
+void v4l2r_sync_client_held(struct v4l2r_context *ctx,
+			    struct v4l2r_surface *surface, bool fence_ok);
+
 /* Block until at least the first target frames have completed decoding, i.e.
  * until ctx->completed >= target. Used to drain the frames that reference a
  * buffer before it is overwritten by a new decode. */
@@ -1055,6 +1079,7 @@ VAStatus v4l2r_wait_completed(struct v4l2r_context *ctx, uint64_t target);
 /* Non-blocking dequeue sweep, used by vaQuerySurfaceStatus. */
 void v4l2r_reap_capture(struct v4l2r_context *ctx);
 void v4l2r_context_fail(struct v4l2r_context *ctx);
+void v4l2r_context_stop(struct v4l2r_context *ctx);
 
 /* --- context management (context.c) --- */
 
@@ -1110,6 +1135,11 @@ void v4l2r_convert_kick(struct v4l2r_context *ctx, int capture_index);
 /* Wait until no in-flight conversion reads this CAPTURE buffer anymore,
  * before the buffer is overwritten by a new decode. Takes ctx->mutex. */
 VAStatus v4l2r_convert_drain_index(struct v4l2r_context *ctx, int capture_index);
+
+/* Wait until no in-flight conversion writes this surface anymore, whatever its
+ * decode status, before the surface is freed. Takes ctx->mutex. */
+void v4l2r_convert_drain_surface(struct v4l2r_context *ctx,
+				 const struct v4l2r_surface *surface);
 
 /* Wait for the surface's pending conversion to finish. Takes ctx->mutex. */
 VAStatus v4l2r_convert_wait(struct v4l2r_surface *surface);

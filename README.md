@@ -146,10 +146,15 @@ As of 2026-09-15:
   This is safe rejection, not support for those streams. See [VP9 testing](tests/README.md#vp9-validation).
 - **Early export needs DMABUF import.** Once a context decodes into client-exported surfaces, a later
   surface whose layout does not match fails instead of falling back to separate buffers.
-  For each new picture written into an already exported buffer, call `vaSyncSurface()`
-  on that surface and check for success before reading it through another API.
-  `vaEndPicture()` can return while decoding is still in progress. A previous sync
-  on the same buffer covers only the previous picture.
+- **Reading decoded dma-bufs.** Call `vaSyncSurface()` for each picture and check for success
+  before reading it through another API. A previous sync on the same buffer covers only the
+  previous picture, and `vaEndPicture()` can return while decoding is still in progress.
+  For surfaces that were exported before, or imported from the client, it returns once the kernel
+  has put the decode's write fence on the dma-buf, or, on kernels that do not and for pictures
+  submitted slice by slice, once the decode has finished. This keeps clients that skip
+  `vaSyncSurface()`, such as Chromium, from showing an older picture, but only `vaSyncSurface()`
+  reports a decode error. It does not cover AV1 on decoders that need `refresh_frame_flags`, where
+  a frame is queued with the next one.
 - **Kernel driver bugs** in AVD itself can hang or crash the system; the kernel patches in
   [omarchy-m1-video](https://github.com/iconidentify/omarchy-m1-video) fix several of them.
 

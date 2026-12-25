@@ -724,16 +724,23 @@ int v4l2r_output_buffer_grow(struct v4l2r_context *ctx,
 
 /* --- CAPTURE buffer pool --- */
 
-static void capture_buffer_cleanup(struct v4l2r_context *ctx,
-				   struct v4l2r_capture_buffer *capture)
+static void capture_unmap(struct v4l2r_capture_buffer *capture)
 {
-	(void)ctx;
-
 	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++) {
 		if (capture->map[i]) {
 			munmap(capture->map[i], capture->plane_size[i]);
 			capture->map[i] = NULL;
 		}
+	}
+}
+
+static void capture_buffer_cleanup(struct v4l2r_context *ctx,
+				   struct v4l2r_capture_buffer *capture)
+{
+	(void)ctx;
+
+	capture_unmap(capture);
+	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++) {
 		if (capture->dmabuf_fd[i] >= 0) {
 			close(capture->dmabuf_fd[i]);
 			capture->dmabuf_fd[i] = -1;
@@ -1121,6 +1128,24 @@ static int capture_attach_backing(struct v4l2r_context *ctx, int index,
 	return 0;
 }
 
+/* A client can export a scaler allocation after seeing a grain picture.
+ * If it then decodes into that surface in an MMAP pool, keep the same
+ * allocation for display and copy from CAPTURE as for a split AV1 pool. */
+bool v4l2r_av1_split_surface(const struct v4l2r_context *ctx,
+			      const struct v4l2r_surface *surface)
+{
+#if HAVE_V4L2_CTRL_AV1
+	return ctx->split_av1 ||
+	       (ctx->codec == &v4l2r_codec_av1 && !ctx->conv &&
+		ctx->capture_memory == V4L2_MEMORY_MMAP && surface->backing &&
+		surface->backing->fgs_backing && surface->backing->exported);
+#else
+	(void)ctx;
+	(void)surface;
+	return false;
+#endif
+}
+
 /*
  * Ensure the surface has a CAPTURE buffer and that the buffer is safe to
  * decode into now. A surface keeps the same buffer for its whole lifetime -
@@ -1184,13 +1209,12 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	 * Pre-exported Chromium surfaces have fgs_backing == false and stay
 	 * intact. */
 	if (!ctx->conv && !ctx->split_av1 && surface->backing &&
-	    surface->backing->fgs_backing &&
+	    surface->backing->fgs_backing && !surface->backing->exported &&
 	    !surface->backing->imported &&
 	    !surface->backing->av1_display &&
 	    surface->capture_index < 0 && !surface->image_refs &&
 	    (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
-	     (!surface->backing->exported &&
-	      !backing_matches_capture(ctx, surface->backing))))
+	     !backing_matches_capture(ctx, surface->backing)))
 		v4l2r_surface_free_backing(surface);
 
 	if (ctx->conv) {
@@ -1202,7 +1226,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 				   "cannot convert into the already-exported surface layout");
 			return -EINVAL;
 		}
-	} else if (!ctx->split_av1 && surface->backing &&
+	} else if (surface->backing && !v4l2r_av1_split_surface(ctx, surface) &&
 		   (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
 		    !backing_matches_capture(ctx, surface->backing)) &&
 		   !backing_takes_copy(ctx, surface->backing)) {
@@ -1309,6 +1333,9 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 	v4l2r_trace("release surface 0x%08x, orphan CAPTURE buffer #%d "
 		  "(free list now %u)\n",
 		  ctx->captures[index].surface->id, index, ctx->free_count + 1);
+	pthread_mutex_lock(&ctx->drv->mutex);
+	ctx->captures[index].surface->capture_exported = false;
+	pthread_mutex_unlock(&ctx->drv->mutex);
 	ctx->captures[index].surface->capture_index = -1;
 	ctx->captures[index].surface = NULL;
 	free_list_push(ctx, index);
@@ -1444,7 +1471,8 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 	 * DMABUF mode the backing IS the CAPTURE buffer's memory, keep it
 	 * too (the buffer holds its own fds, so this only affects the
 	 * client-visible export, which must stay stable). */
-	if (!ctx->conv && !ctx->split_av1 && ctx->capture_memory != V4L2_MEMORY_DMABUF)
+	if (!ctx->conv && ctx->capture_memory != V4L2_MEMORY_DMABUF &&
+	    !v4l2r_av1_split_surface(ctx, surface))
 		v4l2r_surface_free_backing(surface);
 
 	if (starting) {
@@ -1773,7 +1801,8 @@ static void preserve_capture(struct v4l2r_context *ctx, unsigned int index)
 	backing = calloc(1, sizeof(*backing));
 	if (!backing || v4l2r_export_capture_dmabufs(ctx, capture, index) < 0) {
 		free(backing);
-		surface->decode_status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+		if (surface->decode_status == VA_STATUS_SUCCESS)
+			surface->decode_status = VA_STATUS_ERROR_ALLOCATION_FAILED;
 		return;
 	}
 	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
@@ -1790,14 +1819,56 @@ static void preserve_capture(struct v4l2r_context *ctx, unsigned int index)
 		capture->dmabuf_fd[i] = -1;
 		capture->map[i] = NULL;
 	}
+	pthread_mutex_lock(&ctx->drv->mutex);
+	backing->exported = surface->capture_exported;
+	surface->capture_exported = false;
 	surface->backing = backing;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+}
+
+/* Stop both sides before releasing any storage. A failed queue can still
+ * own an unfenced client buffer. If STREAMOFF fails, release the device
+ * instead of leaving it running until the client destroys the context. */
+void v4l2r_context_stop(struct v4l2r_context *ctx)
+{
+	enum v4l2_buf_type type;
+	int ret;
+
+	if (ctx->video_fd < 0 || (!ctx->streaming && !ctx->output_streaming))
+		return;
+
+	type = ctx->output_format.type;
+	ret = ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+	if (ctx->streaming) {
+		type = ctx->capture_format.type;
+		if (ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type) < 0)
+			ret = -1;
+	}
+	if (ret < 0 && ctx->queued_capture) {
+		/* Video-node mappings also hold the file open. Drop them
+		 * before close, keeping completed frames via their dma-bufs. */
+		for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
+			output_buffer_cleanup(ctx, &ctx->output[i]);
+		for (unsigned int i = 0; i < ctx->nb_captures; i++) {
+			struct v4l2r_capture_buffer *cap = &ctx->captures[i];
+
+			if (cap->surface && !cap->surface->backing &&
+			    cap->surface->decode_status == VA_STATUS_SUCCESS &&
+			    v4l2r_export_capture_dmabufs(ctx, cap, i) < 0)
+				cap->surface->decode_status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+			capture_unmap(cap);
+		}
+		close(ctx->video_fd);
+		ctx->video_fd = -1;
+	}
+	ctx->output_streaming = ctx->streaming = false;
+	ctx->queued_capture = ctx->queued_output = ctx->queued_request = 0;
 }
 
 VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 {
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	struct v4l2r_context *ctx;
-	enum v4l2_buf_type type;
 	unsigned int iter = 0;
 	struct v4l2r_surface *surface;
 	struct v4l2r_surface *abandoned;
@@ -1855,14 +1926,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 		}
 	}
 
-	if (ctx->video_fd >= 0 && (ctx->streaming || ctx->output_streaming)) {
-		type = ctx->output_format.type;
-		ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
-		if (ctx->streaming) {
-			type = ctx->capture_format.type;
-			ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
-		}
-	}
+	v4l2r_context_stop(ctx);
 
 	v4l2r_fgs_destroy(ctx);
 	v4l2r_convert_destroy(ctx);
@@ -2066,6 +2130,8 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 {
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	struct v4l2r_context *ctx;
+	struct v4l2r_surface *target;
+	bool one_request;
 	VAStatus status;
 
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
@@ -2108,8 +2174,17 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 		ctx->enc->coded_buf_id = VA_INVALID_ID;
 	}
 
+	/* The codec has already waited for a separate display target. The client
+	 * can hold the reference picture too. */
+	target = ctx->enc ? NULL : ctx->pic.target;
+	one_request = ctx->pic.requests <= 1;
 	ctx->in_picture = false;
 	ctx->pic = (struct v4l2r_picture){0};
+
+	/* A client that already holds the target's dma-buf may read it as soon
+	 * as this returns. Keep this last: ctx may be gone afterwards. */
+	if (status == VA_STATUS_SUCCESS && v4l2r_surface_client_held(drv, target))
+		v4l2r_sync_client_held(ctx, target, one_request);
 
 	return status;
 }

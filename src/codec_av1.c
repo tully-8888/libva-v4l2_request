@@ -1032,16 +1032,8 @@ static void av1_trace_pending(struct v4l2r_context *ctx, VAStatus status)
 static bool av1_surface_needs_fgs_sync(struct v4l2r_context *ctx,
 				       struct v4l2r_surface *surface)
 {
-	bool sync;
-
-	if (!ctx->av1_submit_at_end || !surface)
-		return false;
-
-	pthread_mutex_lock(&ctx->drv->mutex);
-	sync = surface->backing &&
-	       (surface->backing->imported || surface->backing->exported);
-	pthread_mutex_unlock(&ctx->drv->mutex);
-	return sync;
+	return ctx->av1_submit_at_end &&
+	       v4l2r_surface_client_held(ctx->drv, surface);
 }
 
 /* Submit the held frame with the given refresh_frame_flags, temporarily
@@ -1097,17 +1089,14 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 
 	/* A frame without a separate display target still needs the
 	 * clean CAPTURE contents copied to the original linear export. */
-	if (ctx->split_av1 && !display_target && status == VA_STATUS_SUCCESS)
-		display_target = codec->pend_pic.target;
+	struct v4l2r_surface *ref = codec->pend_pic.target;
+	bool split = status == VA_STATUS_SUCCESS && v4l2r_av1_split_surface(ctx, ref);
+	if (split && !display_target)
+		display_target = ref;
 	if (display_target) {
-		if (status == VA_STATUS_SUCCESS) {
-			status = v4l2r_fgs_schedule(ctx, codec->pend_pic.target,
-						    display_target, &fg,
+		if (status == VA_STATUS_SUCCESS)
+			status = v4l2r_fgs_schedule(ctx, ref, display_target, &fg,
 						    apply_grain);
-			if (status == VA_STATUS_SUCCESS &&
-			    av1_surface_needs_fgs_sync(ctx, display_target))
-				(void)v4l2r_fgs_wait(display_target);
-		}
 		if (status != VA_STATUS_SUCCESS) {
 			display_target->status = VASurfaceReady;
 			display_target->decode_status = status;
@@ -1116,13 +1105,19 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 
 	/* A separate display job only fills the grain destination. The
 	 * client can keep the original reference fd across SyncSurface,
-	 * so queue a clean copy too, without waiting in EndPicture. */
-	struct v4l2r_surface *ref = codec->pend_pic.target;
-	if (ctx->split_av1 && display_target != ref && status == VA_STATUS_SUCCESS) {
+	 * so queue a clean copy too. EndPicture waits for it only if the
+	 * client holds that fd already. */
+	if (split && display_target != ref && status == VA_STATUS_SUCCESS) {
 		status = v4l2r_fgs_schedule(ctx, ref, ref, NULL, false);
 		if (status != VA_STATUS_SUCCESS)
 			ref->decode_status = status;
 	}
+
+	/* Schedule both copies before waiting. A display wait can dequeue a
+	 * failed reference, whose error a later schedule would clear. */
+	if (status == VA_STATUS_SUCCESS && display_target &&
+	    av1_surface_needs_fgs_sync(ctx, display_target))
+		(void)v4l2r_fgs_wait(display_target);
 
 	return status;
 }
@@ -1164,6 +1159,18 @@ static VAStatus av1_validate_primary(struct v4l2r_context *ctx)
 	return VA_STATUS_ERROR_INVALID_BUFFER;
 }
 
+/* A distinct display job detaches its old CAPTURE slot. Never recycle
+ * storage that the client exported directly from the decoder. */
+static bool av1_display_busy(struct v4l2r_context *ctx, struct v4l2r_surface *dst)
+{
+	bool busy;
+
+	pthread_mutex_lock(&ctx->drv->mutex);
+	busy = dst->capture_exported || (dst->ctx && dst->ctx != ctx);
+	pthread_mutex_unlock(&ctx->drv->mutex);
+	return busy;
+}
+
 static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 				  struct v4l2r_buffer *buf)
 {
@@ -1203,6 +1210,8 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 					return VA_STATUS_ERROR_INVALID_SURFACE;
 				if (ref_surface->ctx && ref_surface->ctx != ctx)
 					return VA_STATUS_ERROR_SURFACE_BUSY;
+				if (av1_display_busy(ctx, ctx->pic.target))
+					return VA_STATUS_ERROR_SURFACE_BUSY;
 				ctx->pic.display_target = ctx->pic.target;
 				ctx->pic.target = ref_surface;
 				ref_surface->ctx = ctx;
@@ -1217,7 +1226,7 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 							  codec->va_pic.current_display_picture);
 				if (!disp_surface)
 					return VA_STATUS_ERROR_INVALID_SURFACE;
-				if (disp_surface->ctx && disp_surface->ctx != ctx)
+				if (av1_display_busy(ctx, disp_surface))
 					return VA_STATUS_ERROR_SURFACE_BUSY;
 				ctx->pic.display_target = disp_surface;
 				disp_surface->ctx = ctx;

@@ -208,6 +208,7 @@ static void test_mmap_reuse_fgs_surface(bool mark_exported, bool preallocated)
 
     init_mock_driver(&drv);
     init_mock_context(&ctx, &drv, V4L2_MEMORY_MMAP, V4L2_PIX_FMT_NV12);
+    ctx.codec = &v4l2r_codec_av1;
     src.ctx = &ctx;
     dst.ctx = &ctx;
 
@@ -250,7 +251,10 @@ static void test_mmap_reuse_fgs_surface(bool mark_exported, bool preallocated)
     assert(!dst.fgs_pending);
     assert(dqbuf_cap_calls == 1);
     assert(dqbuf_out_calls == 1);
-    assert(dst.backing == NULL);
+    if (mark_exported)
+        assert(dst.backing && dst.backing->exported && dst.backing->fgs_backing);
+    else
+        assert(!dst.backing);
     assert(dst.capture_index >= 0);
 
     v4l2r_surface_free_backing(&dst);

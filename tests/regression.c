@@ -3,8 +3,10 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,8 +24,19 @@ static struct VADriverContext va;
 static struct v4l2r_surface *surface;
 static VASurfaceID sid;
 static int capture_available, capture_flags, poll_ready = 1, queued;
+static int dequeue_errno = EAGAIN;
 static int output_available, output_index, capture_index;
 static short poll_extra;
+/* A dma-buf the client holds, whether the kernel has a write fence on it, and
+ * what happens while EndPicture sleeps until the client may read it. */
+static struct VADriverVTable held_table;
+static VAContextID held_context;
+static int held_fd = -1, naps;
+/* The format converter finishes a job as soon as someone dequeues it. */
+static int converter_fd = -2;
+static bool write_fence, refuse_streamoff;
+static unsigned int output_stops, capture_stops, converter_dequeues;
+static int (*on_nap)(struct pollfd *fd);
 static unsigned char pixels[64 * 6];
 static VAStatus failed_flush(struct v4l2r_context *context, struct v4l2r_surface *target)
 {
@@ -39,25 +52,57 @@ static VAStatus submit_target(struct v4l2r_context *context)
     return v4l2r_decode(context, NULL, 0, true, true);
 }
 
+/* Slice-based: every slice is a request of its own. */
+static VAStatus submit_slice(struct v4l2r_context *context, bool first, bool last)
+{
+    static unsigned char bitstream[V4L2R_OUTPUT_BUFFERS][64];
+
+    if (!first)
+        assert(v4l2r_picture_next_output(context) == VA_STATUS_SUCCESS);
+    context->pic.output->addr = bitstream[context->pic.output->index];
+    return v4l2r_decode(context, NULL, 0, first, last);
+}
+
+static VAStatus submit_two_slices(struct v4l2r_context *context)
+{
+    VAStatus status = submit_slice(context, true, false);
+
+    return status == VA_STATUS_SUCCESS ? submit_slice(context, false, true) : status;
+}
+
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
-    (void)fd;
-    if (request == MEDIA_REQUEST_IOC_REINIT || request == MEDIA_REQUEST_IOC_QUEUE ||
-        request == VIDIOC_STREAMOFF)
+    if (request == MEDIA_REQUEST_IOC_REINIT || request == MEDIA_REQUEST_IOC_QUEUE)
         return 0;
     va_list ap;
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    if (request == VIDIOC_STREAMOFF) {
+        if (V4L2_TYPE_IS_OUTPUT(*(enum v4l2_buf_type *)arg))
+            output_stops++;
+        else
+            capture_stops++;
+        if (refuse_streamoff) {
+            errno = EIO;
+            return -1;
+        }
+        return 0;
+    }
     if (request == VIDIOC_DQBUF) {
         struct v4l2_buffer *b = arg;
+        if (fd == converter_fd) {
+            converter_dequeues++;
+            b->index = 0;
+            return 0;
+        }
         if (V4L2_TYPE_IS_OUTPUT(b->type) && output_available) {
             output_available = 0;
             b->index = output_index;
             return 0;
         }
         if (V4L2_TYPE_IS_OUTPUT(b->type) || !capture_available) {
-            errno = EAGAIN;
+            errno = dequeue_errno;
             return -1;
         }
         capture_available = 0;
@@ -75,7 +120,10 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 
 int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
-    (void)timeout;
+    /* A dma-buf is not readable while a write fence is pending on it. */
+    if (write_fence && count == 1 && fds->fd == held_fd &&
+        fds->events == POLLIN && !timeout)
+        return 0;
     for (nfds_t i = 0; i < count; i++)
         fds[i].revents = poll_ready ? fds[i].events | poll_extra : 0;
     return poll_ready ? (int)count : 0;
@@ -86,6 +134,176 @@ int __wrap___poll_chk(struct pollfd *fds, nfds_t count, int timeout, size_t size
 {
     assert(count <= size / sizeof(*fds));
     return __wrap_poll(fds, count, timeout);
+}
+
+int __wrap_ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+                 const sigset_t *mask)
+{
+    assert(count == 1 && timeout && !mask);
+    /* Other threads must be able to use the display meanwhile. */
+    assert(!pthread_mutex_trylock(&drv.api_mutex));
+    assert(!pthread_mutex_unlock(&drv.api_mutex));
+    naps++;
+    if (on_nap)
+        return on_nap(fds);
+    if (!poll_ready || refuse_streamoff) {
+        assert(!nanosleep(timeout, NULL));
+        return 0;
+    }
+    return __wrap_poll(fds, count, 1);
+}
+
+int __wrap___ppoll_chk(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+                       const sigset_t *mask, size_t size)
+{
+    assert(count <= size / sizeof(*fds));
+    return __wrap_ppoll(fds, count, timeout, mask);
+}
+
+static int nap_until_finished(struct pollfd *fd)
+{
+    capture_available = 1;
+    fd->revents = POLLIN;
+    return 1;
+}
+
+/* The queue fails right behind this frame, while the next one is queued. */
+static int nap_until_queue_error(struct pollfd *fd)
+{
+    V4L2R_CONTEXT(&drv, held_context)->queued_capture |= 2;
+    dequeue_errno = EIO;
+    return nap_until_finished(fd);
+}
+
+static int nap_until_fenced(struct pollfd *fd)
+{
+    (void)fd;
+    write_fence = true;
+    return 0;
+}
+
+/* A signal is no reason to give up, a poll that cannot work is. */
+static int nap_until_interrupted(struct pollfd *fd)
+{
+    if (naps > 1)
+        return nap_until_finished(fd);
+    errno = EINTR;
+    return -1;
+}
+
+static int nap_until_refused(struct pollfd *fd)
+{
+    (void)fd;
+    errno = ENOMEM;
+    return -1;
+}
+
+/* Another thread destroys an object, and creates one that gets the same ID. */
+static void replace_surface(void)
+{
+    VASurfaceID id;
+
+    assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420, 3, 3,
+                               &id, 1, NULL, 0) == VA_STATUS_SUCCESS);
+    assert(id == sid);
+    surface = V4L2R_SURFACE(&drv, sid);
+}
+
+/* The converter is busy with a frame of the new surface. */
+static int nap_until_converting_another(struct pollfd *fd)
+{
+    struct v4l2r_context *c = V4L2R_CONTEXT(&drv, held_context);
+
+    (void)fd;
+    capture_available = 1;
+    replace_surface();
+    assert(!c->conv->busy);
+    surface->ctx = c;
+    surface->convert_pending = true;
+    c->conv->jobs[0].surface = surface;
+    c->conv->busy = 1;
+    return 0;
+}
+
+static int nap_until_broken(struct pollfd *fd)
+{
+    fd->revents = poll_extra = POLLERR;
+    return 1;
+}
+
+static int nap_until_destroyed(struct pollfd *fd)
+{
+    (void)fd;
+    capture_available = 1;
+    assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+    return 0;
+}
+
+/* A context decoding into a surface whose dma-buf the client already holds. */
+static struct v4l2r_context *setup_client_held(void)
+{
+    static const struct v4l2r_codec codec = { .end_picture = submit_target };
+    VADRMPRIMESurfaceDescriptor desc;
+    struct v4l2r_context *c;
+
+    v4l2r_lock_surface_api(&held_table);
+    held_context = v4l2r_handles_alloc(&drv.contexts, sizeof(*c));
+    c = V4L2R_CONTEXT(&drv, held_context);
+    assert(c && !pthread_mutex_init(&c->mutex, NULL));
+    c->id = held_context;
+    c->drv = &drv;
+    c->codec = &codec;
+    c->streaming = true;
+    c->video_fd = memfd_create("decoder", MFD_CLOEXEC);
+    assert(c->video_fd >= 0);
+    c->media_fd = -1;
+    c->output_format = ctx.output_format;
+    c->capture_format = ctx.capture_format;
+    c->capture_memory = V4L2_MEMORY_DMABUF;
+    c->nb_captures = 1;
+    c->captures[0] = ctx.captures[0];
+    c->captures[0].map[0] = NULL;
+    for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++) {
+        c->output[i].index = i;
+        c->output[i].request_fd = -1;
+    }
+    surface->ctx = c;
+
+    surface->backing = calloc(1, sizeof(*surface->backing));
+    assert(surface->backing);
+    *surface->backing = (struct v4l2r_surface_backing) {
+        .pixelformat = V4L2_PIX_FMT_NV12, .width = 4, .height = 4, .pitch = 64,
+        .nb_planes = 1, .plane_size = { sizeof(pixels) },
+    };
+    for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+        surface->backing->dmabuf_fd[i] = -1;
+    held_fd = memfd_create("frame", MFD_CLOEXEC);
+    surface->backing->dmabuf_fd[0] = dup(held_fd);
+    assert(held_fd >= 0 && surface->backing->dmabuf_fd[0] >= 0);
+    c->captures[0].dmabuf_fd[0] = held_fd;
+
+    assert(held_table.vaExportSurfaceHandle(&va, sid, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                            0, &desc) == VA_STATUS_SUCCESS);
+    assert(!close(desc.objects[0].fd));
+    return c;
+}
+
+static struct v4l2r_convert *setup_converter(struct v4l2r_context *c)
+{
+    struct v4l2r_convert *conv = calloc(1, sizeof(*conv));
+
+    assert(conv);
+    conv->fd = converter_fd = memfd_create("converter", MFD_CLOEXEC);
+    conv->output_format = conv->capture_format = c->capture_format;
+    assert(conv->fd >= 0);
+    return c->conv = conv;
+}
+
+static void decode_client_held(void)
+{
+    assert(held_table.vaBeginPicture(&va, held_context, sid) == VA_STATUS_SUCCESS);
+    assert(held_table.vaEndPicture(&va, held_context) == VA_STATUS_SUCCESS);
 }
 
 static void setup(void)
@@ -399,6 +617,185 @@ int main(int argc, char **argv)
         assert(table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
         assert(c->failed && surface->decode_status == VA_STATUS_ERROR_OPERATION_FAILED);
         pthread_mutex_destroy(&c->mutex);
+    } else if (!strcmp(argv[1], "client-held-finish")) {
+        /* No kernel fence: the frame is finished when EndPicture returns. */
+        struct v4l2r_context *c = setup_client_held();
+        on_nap = nap_until_finished;
+        decode_client_held();
+        assert(naps == 1 && !c->queued_capture && surface->status == VASurfaceReady);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
+
+        /* EndPicture still reports the submission, vaSyncSurface the decode.
+         * The client also holds what it imported... */
+        surface->backing->exported = false;
+        surface->backing->imported = true;
+        capture_flags = V4L2_BUF_FLAG_ERROR;
+        decode_client_held();
+        assert(naps == 2 && !c->queued_capture && !c->failed);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_DECODING_ERROR);
+        /* ...but not what never left the driver: do not wait for that. */
+        surface->backing->imported = false;
+        capture_flags = 0;
+        decode_client_held();
+        assert(naps == 2 && c->queued_capture == 1);
+        surface->backing->exported = true;
+        capture_available = 1;
+        on_nap = nap_until_broken;
+        decode_client_held();
+        assert(naps == 3 && c->failed);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-error")) {
+        /* The frame is finished, but the wait for it met an error: report it. */
+        struct v4l2r_context *c = setup_client_held();
+        on_nap = nap_until_queue_error;
+        decode_client_held();
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
+        assert(naps == 1 && c->failed && !c->queued_capture && c->completed == 1);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-fence")) {
+        /* The kernel fences the dma-buf shortly after the submission. */
+        struct v4l2r_context *c = setup_client_held();
+        on_nap = nap_until_fenced;
+        decode_client_held();
+        assert(naps == 1 && c->queued_capture == 1);
+        assert(surface->status == VASurfaceRendering);
+        capture_available = 1;
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
+
+        /* It is already there: do not sleep, and leave the decode running. */
+        decode_client_held();
+        assert(naps == 1 && c->queued_capture == 1);
+        capture_available = 1;
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-slices")) {
+        /* The first slice's fence says nothing about the last one. */
+        static const struct v4l2r_codec slices = { .end_picture = submit_two_slices };
+        struct v4l2r_context *c = setup_client_held();
+        const struct v4l2r_codec *frames = c->codec;
+#if HAVE_V4L2_M2M_HOLD_CAPTURE_BUF
+        c->output_capabilities = V4L2_BUF_CAP_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
+#endif
+        c->codec = &slices;
+        write_fence = true;
+        on_nap = nap_until_finished;
+        decode_client_held();
+        assert(naps == 1 && !c->queued_capture && surface->status == VASurfaceReady);
+        /* That of a picture in one request covers all of it. */
+        c->codec = frames;
+        decode_client_held();
+        assert(naps == 1 && c->queued_capture == 1);
+        capture_available = 1;
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-capture")) {
+        /* The client decodes first, and exports the CAPTURE buffer itself. */
+        VADRMPRIMESurfaceDescriptor desc;
+        struct v4l2r_context *c = setup_client_held();
+        v4l2r_surface_free_backing(surface);
+        c->capture_memory = V4L2_MEMORY_MMAP;
+        decode_client_held();
+        assert(!naps && c->queued_capture == 1);
+        capture_available = 1;
+        assert(held_table.vaExportSurfaceHandle(&va, sid,
+            VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, 0, &desc) == VA_STATUS_SUCCESS);
+        assert(!close(desc.objects[0].fd));
+        assert(!surface->backing && surface->capture_index == 0);
+        on_nap = nap_until_finished;
+        decode_client_held();
+        assert(naps == 1 && !c->queued_capture);
+        /* The memory stays with the surface, and so does the client's hold. */
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(surface->backing && surface->backing->exported && !surface->capture_exported);
+        assert(v4l2r_surface_client_held(&drv, surface));
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-poll-error")) {
+        char *log = NULL;
+        size_t size;
+        FILE *sink = open_memstream(&log, &size);
+        struct v4l2r_context *c = setup_client_held();
+        assert(sink);
+        v4l2r_diag_configure(&(struct v4l2r_diag_options) {
+            .mode = V4L2R_DIAG_MODE_JSON, .sink = sink });
+        on_nap = nap_until_interrupted;
+        decode_client_held();
+        assert(naps == 2 && !c->failed && !c->queued_capture);
+        on_nap = nap_until_refused;
+        decode_client_held();
+        assert(naps == 3 && c->failed);
+        assert(output_stops == 1 && capture_stops == 1 && !c->queued_capture);
+        assert(c->completed == 1 && surface->status == VASurfaceReady);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
+        assert(!fflush(sink) && strstr(log, "ENOMEM") && !strstr(log, "ETIMEDOUT"));
+        v4l2r_diag_configure(NULL);
+        assert(!fclose(sink));
+        free(log);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-timeout")) {
+        struct v4l2r_context *c = setup_client_held();
+        int decoder = c->video_fd;
+        c->output[1].request_fd = dup(decoder);
+        assert(c->output[1].request_fd >= 0);
+        c->output[1].size = sizeof(pixels);
+        c->output[1].addr = mmap(NULL, sizeof(pixels), PROT_READ, MAP_SHARED, decoder, 0);
+        assert(c->output[1].addr != MAP_FAILED);
+        refuse_streamoff = true;
+        decode_client_held();
+        assert(!c->output[1].addr && c->output[1].request_fd == -1);
+        assert(naps && c->failed && !c->queued_capture && !c->completed);
+        assert(output_stops == 1 && capture_stops == 1 && c->video_fd == -1);
+        assert(fcntl(decoder, F_GETFD) < 0 && errno == EBADF);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "convert-destroy")) {
+        /* The converter is still writing the frame when the queue fails. It
+         * must be done with the surface before that is freed. */
+        struct v4l2r_context *c = setup_client_held();
+        struct v4l2r_convert *conv = setup_converter(c);
+        surface->backing->exported = false;
+        decode_client_held();
+        c->queued_capture |= 2;
+        capture_available = 1;
+        dequeue_errno = EIO;
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+        assert(c->failed && conv->next_slot == 1 && !conv->busy);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-convert")) {
+        /* The same before EndPicture hands the frame to the client. The error
+         * of the decode stays. */
+        struct v4l2r_context *c = setup_client_held();
+        struct v4l2r_convert *conv = setup_converter(c);
+        on_nap = nap_until_queue_error;
+        decode_client_held();
+        assert(naps == 1 && c->failed && conv->next_slot == 1);
+        assert(!conv->busy && !conv->failed && !surface->convert_pending);
+        assert(converter_dequeues == 2 && !conv->jobs[0].surface);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-replaced")) {
+        /* Do not wait for the new surface that has the ID of the old one. */
+        struct v4l2r_context *c = setup_client_held();
+        struct v4l2r_convert *conv = setup_converter(c);
+        on_nap = nap_until_converting_another;
+        decode_client_held();
+        assert(naps == 1 && !c->failed);
+        assert(conv->busy == 1 && surface->convert_pending);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroyContext(&va, held_context) == VA_STATUS_SUCCESS);
+    } else if (!strcmp(argv[1], "client-held-destroy")) {
+        /* Another thread destroys the context while EndPicture sleeps. */
+        setup_client_held();
+        on_nap = nap_until_destroyed;
+        decode_client_held();
+        assert(naps == 1 && !surface->ctx);
+        assert(held_table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
+        assert(held_table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
     } else {
         abort();
     }

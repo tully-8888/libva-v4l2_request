@@ -309,7 +309,9 @@ bool v4l2r_capture_offers(int fd, uint32_t type, uint32_t pixelformat)
 
 const struct v4l2r_format_info *v4l2r_capture_format_info(struct v4l2r_context *ctx)
 {
-	if (!ctx->streaming)
+	/* A failed wait stops the queues. Earlier completed frames still
+	 * have the negotiated layout. */
+	if (!ctx->streaming && !ctx->completed)
 		return NULL;
 
 	return v4l2r_format_by_pixelformat(

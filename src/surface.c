@@ -297,6 +297,8 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 		pthread_mutex_lock(&drv->mutex);
 		id = v4l2r_handles_alloc(&drv->surfaces, sizeof(*surface));
 		surface = V4L2R_SURFACE(drv, id);
+		if (surface)
+			surface->generation = ++drv->generation;
 		pthread_mutex_unlock(&drv->mutex);
 		if (!surface) {
 			status = VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -426,6 +428,10 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		 * detached from the surface and returned to the free pool
 		 * for reuse by later decodes. */
 		v4l2r_surface_ready(surface);
+		/* That stops at a failed decode, but the converter may still
+		 * be writing the frame. */
+		if (surface->ctx)
+			v4l2r_convert_drain_surface(surface->ctx, surface);
 		if (surface->ctx && surface->ctx->fgs)
 			v4l2r_fgs_drain_surface(surface->ctx, surface);
 		if (surface->ctx && surface->capture_index >= 0)
@@ -679,6 +685,22 @@ static void surface_backing_destroy(struct v4l2r_surface_backing *backing)
 			close(backing->dmabuf_fd[i]);
 	}
 	free(backing);
+}
+
+bool v4l2r_surface_client_held(struct v4l2r_driver *drv,
+			       struct v4l2r_surface *surface)
+{
+	bool held;
+
+	if (!surface)
+		return false;
+
+	pthread_mutex_lock(&drv->mutex);
+	held = surface->capture_exported ||
+	       (surface->backing &&
+		(surface->backing->imported || surface->backing->exported));
+	pthread_mutex_unlock(&drv->mutex);
+	return held;
 }
 
 void v4l2r_surface_clear_derive_probe(struct v4l2r_driver *drv,
@@ -2198,6 +2220,8 @@ int v4l2r_export_capture_dmabufs(struct v4l2r_context *ctx,
 		if (capture->dmabuf_fd[i] >= 0)
 			continue;
 
+		if (ctx->video_fd < 0)
+			return -EBADF;
 		if (ioctl(ctx->video_fd, VIDIOC_EXPBUF, &exportbuffer) < 0) {
 			int ret = -errno;
 
@@ -2278,7 +2302,8 @@ VAStatus v4l2r_surface_capture_view(struct v4l2r_surface *surface,
 
 					/* DMABUF-mode buffers have no mmap offset on
 					 * the video node; map the dma-buf itself. */
-					if (ctx->capture_memory == V4L2_MEMORY_DMABUF)
+					if (ctx->capture_memory == V4L2_MEMORY_DMABUF ||
+					    ctx->video_fd < 0)
 						addr = mmap(NULL, capture->plane_size[i],
 							    PROT_READ | PROT_WRITE,
 							    MAP_SHARED,
@@ -2469,8 +2494,8 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 		    v4l2r_surface_convert_backing(drv, surface) !=
 		    VA_STATUS_SUCCESS)
 			return VA_STATUS_ERROR_OPERATION_FAILED;
-	} else if (surface->ctx && !surface->ctx->split_av1 &&
-		   surface->capture_index >= 0) {
+	} else if (surface->ctx && surface->capture_index >= 0 &&
+		   !v4l2r_av1_split_surface(surface->ctx, surface)) {
 		return v4l2r_surface_capture_view(surface, need_maps, view);
 	}
 
@@ -2870,6 +2895,8 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 		pthread_mutex_lock(&drv->mutex);
 		if (surface->backing)
 			surface->backing->exported = true;
+		else
+			surface->capture_exported = true;
 		pthread_mutex_unlock(&drv->mutex);
 	}
 	return status;

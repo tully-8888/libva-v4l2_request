@@ -613,6 +613,31 @@ VAStatus v4l2r_convert_drain_index(struct v4l2r_context *ctx, int capture_index)
 	return status;
 }
 
+void v4l2r_convert_drain_surface(struct v4l2r_context *ctx,
+				 const struct v4l2r_surface *surface)
+{
+	struct v4l2r_convert *conv = ctx->conv;
+	bool in_flight = true;
+
+	if (!conv)
+		return;
+
+	pthread_mutex_lock(&ctx->mutex);
+	while (in_flight) {
+		in_flight = false;
+		for (unsigned int i = 0; i < V4L2R_CONVERT_SLOTS; i++) {
+			if ((conv->busy & (1u << i)) &&
+			    conv->jobs[i].surface == surface)
+				in_flight = true;
+		}
+
+		/* A failure cancels all jobs. */
+		if (in_flight && convert_reap(ctx, true) < 0)
+			break;
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+}
+
 VAStatus v4l2r_convert_wait(struct v4l2r_surface *surface)
 {
 	struct v4l2r_context *ctx = surface->ctx;
@@ -1586,7 +1611,7 @@ void v4l2r_fgs_fail_locked(struct v4l2r_context *ctx)
 			fgs->pending[i].src_capture_index = -1;
 		}
 	}
-	fgs_clear_inflight_locked(fgs, true);
+	fgs_teardown_locked(fgs, true);
 }
 
 void v4l2r_fgs_destroy(struct v4l2r_context *ctx)
@@ -1596,7 +1621,6 @@ void v4l2r_fgs_destroy(struct v4l2r_context *ctx)
 
 	pthread_mutex_lock(&ctx->mutex);
 	v4l2r_fgs_fail_locked(ctx);
-	fgs_teardown_locked(ctx->fgs, true);
 	free(ctx->fgs);
 	ctx->fgs = NULL;
 	pthread_mutex_unlock(&ctx->mutex);
@@ -2149,8 +2173,7 @@ static VAStatus fgs_execute_pending_locked(struct v4l2r_context *ctx,
 	 * so v4l2r_surface_view() presents the FGS backing instead. */
 	/* A clean split frame has one VA ID but two distinct buffers.
 	 * Its CAPTURE slot remains a live reference after presentation. */
-	if (!(ctx->split_av1 && dst == src) &&
-	    dst->ctx == ctx && dst->capture_index >= 0) {
+	if (dst != src && dst->ctx == ctx && dst->capture_index >= 0) {
 		if (fgs_index_in_flight_locked(fgs, dst->capture_index)) {
 			if (!allow_blocking)
 				return VA_STATUS_ERROR_SURFACE_BUSY;

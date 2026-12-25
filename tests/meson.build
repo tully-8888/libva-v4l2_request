@@ -63,14 +63,20 @@ regression = executable('regression', 'regression.c', driver_sources,
   c_args: ['-UNDEBUG'],
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
-  link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+  link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
+              '-Wl,--wrap=ppoll', '-Wl,--wrap=__ppoll_chk'])
 regression_cases = ['decode-error', 'submission-error', 'export-error', 'reuse-timeout', 'reader-timeout',
                     'refwait-timeout', 'export-timeout', 'flush-error',
                     'image-dimensions', 'odd-image-copy', 'buffer-zero',
                     'context-lifetime', 'context-error', 'context-timeout',
                     'output-grown', 'request-timeout',
                     'bitstream-overflow', 'derive-bounds', 'invalid-poll',
-                    'dmabuf-endpicture-sync', 'mmap-endpicture-sync']
+                    'dmabuf-endpicture-sync', 'mmap-endpicture-sync',
+                    'client-held-finish', 'client-held-error',
+                    'client-held-fence', 'client-held-destroy',
+                    'client-held-slices', 'client-held-capture',
+                    'client-held-poll-error', 'client-held-timeout', 'client-held-convert',
+                    'client-held-replaced', 'convert-destroy']
 # image-bounds needs the P010 capture format from Linux 6.0 UAPI headers.
 if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1
   regression_cases += 'image-bounds'
@@ -474,13 +480,15 @@ if conf.get('HAVE_V4L2_CTRL_AV1') == 1
     c_args: ['-UNDEBUG'],
     include_directories: [root_inc, include_directories('../src')],
     dependencies: [libva_dep, libdrm_dep, threads_dep],
-    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'])
+    link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
+                '-Wl,--wrap=ppoll', '-Wl,--wrap=__ppoll_chk'])
   interchange_env = {'LIBVA_V4L2_APPLE_INTERCHANGE': '1'}
   foreach case : ['no-grain-unspecified-display', 'endpicture-nonblocking',
                   'imported-layout', 'destroy-active-display',
                   'poll-only-cpu-fallback', 'mode-switch-nonblocking',
                   'imported-invalid-modifier', 'rebind-pending-display',
-                  'split-clean-display', 'split-two-targets',
+                  'split-clean-display', 'split-two-targets', 'split-client-held',
+                  'exported-capture', 'cancel-scaler', 'split-both-held', 'split-decode-error',
                   'interchange-display', 'interchange-cpu-copy',
                   'interchange-cpu-copy-probe', 'zero-copy-fgs-sync']
     test('av1-fgs-' + case, av1_fgs, args: [case], timeout: 15,

@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <linux/media.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,6 +49,9 @@ static unsigned int scaler_dqbuf_out_calls;
 static unsigned int scaler_dqbuf_cap_calls;
 static unsigned int scaler_req_queue_calls;
 static unsigned int scaler_poll_calls;
+static unsigned int dec_naps;
+static bool dec_write_fence, dec_error, dec_dq_error;
+static unsigned int scaler_stops;
 static uint32_t scaler_cap_pixfmt;
 
 static int mock_src_memfd = -1;
@@ -62,6 +66,9 @@ static int alloc_dummy_fd(void)
 
 static void reset_mock_state(void)
 {
+	dec_naps = 0;
+	dec_write_fence = dec_error = dec_dq_error = false;
+	scaler_stops = 0;
 	dec_capture_ready = true;
 	scaler_capture_ready = true;
 	dec_fifo_out_head = dec_fifo_out_tail = 0;
@@ -153,7 +160,10 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 		return 0;
 	case VIDIOC_S_EXT_CTRLS:
 	case VIDIOC_STREAMON:
+		return 0;
 	case VIDIOC_STREAMOFF:
+		if (!is_decoder_fd(fd))
+			scaler_stops++;
 		return 0;
 	case VIDIOC_QBUF: {
 		const struct v4l2_buffer *b = arg;
@@ -185,6 +195,10 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 				}
 				b->index = dec_fifo_out[dec_fifo_out_head++ % 64];
 			} else {
+				if (dec_dq_error) {
+					errno = EIO;
+					return -1;
+				}
 				if (!dec_capture_ready ||
 				    dec_fifo_cap_head == dec_fifo_cap_tail) {
 					errno = EAGAIN;
@@ -211,7 +225,8 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 				scaler_dqbuf_cap_calls++;
 			}
 		}
-		b->flags = 0;
+		b->flags = is_decoder_fd(fd) && !V4L2_TYPE_IS_OUTPUT(b->type) &&
+			   dec_error ? V4L2_BUF_FLAG_ERROR : 0;
 		return 0;
 	}
 	default:
@@ -222,7 +237,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 
 int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
-	(void)timeout;
+	/* The decode's write fence is pending on every dma-buf. */
+	if (dec_write_fence && count == 1 && fds->events == POLLIN && !timeout)
+		return 0;
 	for (nfds_t i = 0; i < count; i++) {
 		if (!is_decoder_fd(fds[i].fd))
 			scaler_poll_calls++;
@@ -235,6 +252,24 @@ int __wrap___poll_chk(struct pollfd *fds, nfds_t count, int timeout, size_t size
 {
 	assert(count <= size / sizeof(*fds));
 	return __wrap_poll(fds, count, timeout);
+}
+
+/* EndPicture sleeps until the decoder has finished the frame. */
+int __wrap_ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+		 const sigset_t *mask)
+{
+	assert(count == 1 && fds->fd == dec_video_fd && timeout && !mask);
+	dec_naps++;
+	dec_capture_ready = true;
+	fds->revents = fds->events;
+	return 1;
+}
+
+int __wrap___ppoll_chk(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+		       const sigset_t *mask, size_t size)
+{
+	assert(count <= size / sizeof(*fds));
+	return __wrap_ppoll(fds, count, timeout, mask);
 }
 
 /* --- test harness --- */
@@ -277,6 +312,7 @@ static void setup_ctx(bool enable_scaler, bool enable_fgs)
 	ctx = V4L2R_CONTEXT(&drv, ctx_id);
 	assert(ctx);
 	ctx->drv = &drv;
+	ctx->id = ctx_id;
 	ctx->codec = &v4l2r_codec_av1;
 	assert(!pthread_mutex_init(&ctx->mutex, NULL));
 
@@ -1015,12 +1051,75 @@ static void test_rebind_pending_display(void)
 	teardown_ctx();
 }
 
-/* A clean picture after a grain picture has just one VA ID. CAPTURE
- * remains the reference and the scaler writes the linear display buffer. */
-static void test_split_clean_display(void)
+/* Failing a later decode must stop the scaler before dropping its jobs.
+ * The earlier, completed reference remains readable. */
+static void test_cancel_scaler(void)
 {
 	setup_ctx(true, true);
-	ctx->split_av1 = true;
+	VASurfaceID ref = alloc_bound_surface();
+	VASurfaceID disp = alloc_unbound_surface();
+	VASurfaceID next = alloc_bound_surface();
+	VADRMPRIMESurfaceDescriptor desc;
+	VADecPictureParameterBufferAV1 pic = make_key_pic(ref, disp, true);
+
+	scaler_capture_ready = false;
+	assert(v4l2r_BeginPicture(&va, ctx_id, ref) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	assert(v4l2r_SyncSurface(&va, ref) == VA_STATUS_SUCCESS);
+	assert(scaler_qbuf_cap_calls == 1 && !scaler_dqbuf_cap_calls && !scaler_stops);
+
+	pic = make_key_pic(next, VA_INVALID_SURFACE, false);
+	assert(v4l2r_BeginPicture(&va, ctx_id, next) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	dec_dq_error = true;
+	assert(v4l2r_SyncSurface(&va, next) == VA_STATUS_ERROR_OPERATION_FAILED);
+	assert(scaler_stops == 2 && !scaler_dqbuf_cap_calls);
+	assert(v4l2r_SyncSurface(&va, disp) == VA_STATUS_ERROR_OPERATION_FAILED);
+	assert(v4l2r_ExportSurfaceHandle(&va, ref, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+					0, &desc) == VA_STATUS_SUCCESS);
+	assert(!close(desc.objects[0].fd));
+	teardown_ctx();
+}
+
+/* A descriptor exported after decode points directly into the MMAP pool.
+ * A display job must never orphan that slot while its surface is live. */
+static void test_exported_capture(bool begin_display)
+{
+	setup_ctx(true, true);
+	VASurfaceID ref = alloc_bound_surface();
+	VASurfaceID disp = alloc_bound_surface();
+	struct v4l2r_surface *d = V4L2R_SURFACE(&drv, disp);
+	int index = d->capture_index;
+	VADRMPRIMESurfaceDescriptor desc;
+	VADecPictureParameterBufferAV1 pic = make_key_pic(disp, VA_INVALID_SURFACE, false);
+
+	assert(v4l2r_BeginPicture(&va, ctx_id, disp) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	assert(v4l2r_ExportSurfaceHandle(&va, disp, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+					0, &desc) == VA_STATUS_SUCCESS);
+	assert(!d->backing && d->capture_exported);
+	int fd = ctx->captures[index].dmabuf_fd[0];
+
+	pic = make_key_pic(ref, disp, true);
+	assert(v4l2r_BeginPicture(&va, ctx_id, begin_display ? disp : ref) == VA_STATUS_SUCCESS);
+	assert(render_av1_buffers(&pic, true) == VA_STATUS_ERROR_SURFACE_BUSY);
+	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_ERROR_SURFACE_BUSY);
+	assert(ctx->submitted == 1 && !scaler_qbuf_cap_calls && !ctx->free_count);
+	assert(d->capture_index == index && ctx->captures[index].surface == d);
+	assert(d->capture_exported && !d->backing && ctx->captures[index].dmabuf_fd[0] == fd);
+	assert(!close(desc.objects[0].fd));
+	teardown_ctx();
+}
+
+/* A clean picture after a grain picture has just one VA ID. CAPTURE
+ * remains the reference and the scaler writes the linear display buffer. */
+static void test_split_clean_display(bool exported_fgs)
+{
+	setup_ctx(true, true);
+	ctx->split_av1 = !exported_fgs;
 	VASurfaceID id = alloc_bound_surface();
 	struct v4l2r_surface *s = V4L2R_SURFACE(&drv, id);
 	int index = s->capture_index;
@@ -1028,12 +1127,15 @@ static void test_split_clean_display(void)
 
 	assert(v4l2r_surface_alloc_scaler_backing(&drv, s, V4L2_PIX_FMT_NV12,
 		TEST_W, TEST_H, TEST_W, TEST_SIZE) == VA_STATUS_SUCCESS);
-	s->backing->av1_display = true;
+	s->backing->av1_display = !exported_fgs;
+	s->backing->exported = exported_fgs;
 	int fd = s->backing->dmabuf_fd[0];
 	VADecPictureParameterBufferAV1 pic = make_key_pic(id, VA_INVALID_SURFACE, false);
 	assert(v4l2r_BeginPicture(&va, ctx_id, id) == VA_STATUS_SUCCESS);
 	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
 	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+	if (exported_fgs)
+		assert(scaler_dqbuf_cap_calls == 1 && scaler_dst_fd[0] == fd);
 	assert(v4l2r_SyncSurface(&va, id) == VA_STATUS_SUCCESS);
 	assert(scaler_qbuf_cap_calls == 1);
 	assert(s->capture_index == index && ctx->captures[index].surface == s);
@@ -1048,7 +1150,8 @@ static void test_split_clean_display(void)
 
 /* Both pre-exported buffers must receive this picture, even when
  * the client keeps the original descriptors and just synchronizes. */
-static void test_split_two_targets(bool begin_display)
+static void test_split_two_targets(bool begin_display, bool ref_exported,
+				   bool both, bool error)
 {
 	setup_ctx(true, true);
 	ctx->split_av1 = true;
@@ -1063,14 +1166,44 @@ static void test_split_two_targets(bool begin_display)
 	assert(v4l2r_surface_alloc_scaler_backing(&drv, d, V4L2_PIX_FMT_NV12,
 		TEST_W, TEST_H, TEST_W, TEST_SIZE) == VA_STATUS_SUCCESS);
 	r->backing->av1_display = d->backing->av1_display = true;
+	r->backing->exported = ref_exported;
+	d->backing->exported = both;
+	dec_error = error;
 	int clean = r->backing->dmabuf_fd[0];
 	int grain = d->backing->dmabuf_fd[0];
 	assert(clean != grain);
 	VADecPictureParameterBufferAV1 pic = make_key_pic(ref, disp, true);
 	assert(v4l2r_BeginPicture(&va, ctx_id, begin_display ? disp : ref) == VA_STATUS_SUCCESS);
 	assert(render_av1_buffers(&pic, true) == VA_STATUS_SUCCESS);
-	assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
-	assert(scaler_qbuf_cap_calls == 0);
+	if (both) {
+		assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+		assert(!r->fgs_pending && !d->fgs_pending && dec_dqbuf_cap_calls == 1);
+		if (error) {
+			assert(!scaler_qbuf_cap_calls);
+			assert(v4l2r_SyncSurface(&va, ref) == VA_STATUS_ERROR_DECODING_ERROR);
+			assert(v4l2r_SyncSurface(&va, disp) == VA_STATUS_ERROR_DECODING_ERROR);
+			teardown_ctx();
+			return;
+		}
+		assert(scaler_dqbuf_cap_calls == 2);
+	} else if (ref_exported) {
+		/* The fence is on the CAPTURE buffer, and the client reads the
+		 * clean copy: EndPicture waits for that one. */
+		ctx->captures[index].dmabuf_fd[0] = alloc_dummy_fd();
+		dec_capture_ready = false;
+		dec_write_fence = true;
+		assert(!pthread_mutex_lock(&drv.api_mutex));
+		assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+		assert(!pthread_mutex_unlock(&drv.api_mutex));
+		dec_write_fence = false;
+		assert(dec_naps == 1 && dec_dqbuf_cap_calls == 1);
+		assert(!r->fgs_pending && r->decode_status == VA_STATUS_SUCCESS);
+		assert(scaler_dqbuf_cap_calls &&
+		       (scaler_dst_fd[0] == clean || scaler_dst_fd[1] == clean));
+	} else {
+		assert(v4l2r_EndPicture(&va, ctx_id) == VA_STATUS_SUCCESS);
+		assert(!dec_naps && r->fgs_pending && scaler_qbuf_cap_calls == 0);
+	}
 	assert(v4l2r_SyncSurface(&va, begin_display ? disp : ref) == VA_STATUS_SUCCESS);
 	assert(v4l2r_SyncSurface(&va, begin_display ? ref : disp) == VA_STATUS_SUCCESS);
 	assert(scaler_qbuf_cap_calls == 2);
@@ -1371,11 +1504,27 @@ int main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
 
-	if (!strcmp(which, "all") || !strcmp(which, "split-clean-display"))
-		test_split_clean_display();
+	if (!strcmp(which, "all") || !strcmp(which, "cancel-scaler"))
+		test_cancel_scaler();
+	if (!strcmp(which, "all") || !strcmp(which, "exported-capture")) {
+		test_exported_capture(false);
+		test_exported_capture(true);
+	}
+	if (!strcmp(which, "all") || !strcmp(which, "split-both-held"))
+		test_split_two_targets(true, true, true, false);
+	if (!strcmp(which, "all") || !strcmp(which, "split-decode-error"))
+		test_split_two_targets(false, true, true, true);
+	if (!strcmp(which, "all") || !strcmp(which, "split-clean-display")) {
+		test_split_clean_display(false);
+		test_split_clean_display(true);
+	}
 	if (!strcmp(which, "all") || !strcmp(which, "split-two-targets")) {
-		test_split_two_targets(false);
-		test_split_two_targets(true);
+		test_split_two_targets(false, false, false, false);
+		test_split_two_targets(true, false, false, false);
+	}
+	if (!strcmp(which, "all") || !strcmp(which, "split-client-held")) {
+		test_split_two_targets(false, true, false, false);
+		test_split_two_targets(true, true, false, false);
 	}
 	if (!strcmp(which, "all") || !strcmp(which, "rebind-pending-display"))
 		test_rebind_pending_display();
