@@ -105,7 +105,8 @@ static void profiles(void)
     assert(main && main10);
     assert(entrypoints(VAProfileHEVCMain) == 1 && entrypoints(VAProfileHEVCMain10) == 1);
     assert(rt_format_of(VAProfileHEVCMain) == VA_RT_FORMAT_YUV420);
-    assert(rt_format_of(VAProfileHEVCMain10) == VA_RT_FORMAT_YUV420_10);
+    const unsigned int main10_formats = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+    assert(rt_format_of(VAProfileHEVCMain10) == main10_formats);
 
     for (unsigned int i = 0; i < NB_UNADVERTISED; i++) {
         assert(entrypoints(unadvertised[i]) == 0);
@@ -113,7 +114,7 @@ static void profiles(void)
         assert(id == VA_INVALID_ID);
     }
 
-    /* A Main or Main10 config only accepts its own 4:2:0 RT format. */
+    /* Neither profile supports other chroma formats or 12-bit targets. */
     static const unsigned int refused[] = {
         VA_RT_FORMAT_YUV422, VA_RT_FORMAT_YUV444, VA_RT_FORMAT_YUV400,
         VA_RT_FORMAT_YUV422_10, VA_RT_FORMAT_YUV444_10,
@@ -127,14 +128,19 @@ static void profiles(void)
     }
     assert(create_config(VAProfileHEVCMain, VA_RT_FORMAT_YUV420_10, &id) ==
            VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
-    assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420, &id) ==
-           VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    /* Chromium probes with YUV420 and still needs 10-bit surfaces. */
+    assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420, &id) == VA_STATUS_SUCCESS);
+    VAConfigAttrib attrs[V4L2R_MAX_CONFIG_ATTRIBUTES];
+    int n = 0;
+    assert(v4l2r_QueryConfigAttributes(&va, id, NULL, NULL, attrs, &n) == VA_STATUS_SUCCESS);
+    assert(n == 1 && attrs[0].type == VAConfigAttribRTFormat && attrs[0].value == main10_formats);
+    assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     assert(create_config(VAProfileHEVCMain, VA_RT_FORMAT_YUV420, &id) == VA_STATUS_SUCCESS);
     assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420);
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     assert(create_config(VAProfileHEVCMain10, VA_RT_FORMAT_YUV420_10, &id) ==
            VA_STATUS_SUCCESS);
-    assert(V4L2R_CONFIG(&drv, id)->rt_format == VA_RT_FORMAT_YUV420_10);
+    assert(V4L2R_CONFIG(&drv, id)->rt_format == main10_formats);
     assert(v4l2r_DestroyConfig(&va, id) == VA_STATUS_SUCCESS);
     /* No refused config leaked a handle. */
     assert(create_config(VAProfileHEVCMain, 0, &id) == VA_STATUS_SUCCESS &&
@@ -197,6 +203,7 @@ static void accepted(VAProfile profile, unsigned int chroma_format_idc,
     picture_init(chroma_format_idc, luma, chroma);
     assert(hevc_render_buffer(&ctx, &pic_buffer) == VA_STATUS_SUCCESS);
     assert(codec.have_pic && !codec.failed);
+    assert(ctx.bit_depth == luma);
     assert(codec.sps.bit_depth_luma_minus8 == luma - 8);
     assert(codec.sps.bit_depth_chroma_minus8 == chroma - 8);
     assert(codec.sps.chroma_format_idc == chroma_format_idc);
@@ -227,6 +234,11 @@ static void picture_cases(void)
     accepted(VAProfileHEVCMain, 1, 8, 8);
     accepted(VAProfileHEVCMain10, 1, 10, 10);
     accepted(VAProfileHEVCMain10, 1, 8, 8);
+    ctx.streaming = true;
+    assert(hevc_begin_picture(&ctx) == VA_STATUS_SUCCESS);
+    picture_init(1, 10, 10);
+    assert(hevc_render_buffer(&ctx, &pic_buffer) == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    assert(ctx.bit_depth == 8);
 
     /* The known firmware-reset stream: 10-bit luma with 9-bit chroma
      * (TSUNEQBD_A_MAIN10_Technicolor_2), plus every other unequal pairing. */

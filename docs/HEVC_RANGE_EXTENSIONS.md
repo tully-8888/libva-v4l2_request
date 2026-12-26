@@ -37,10 +37,11 @@ Symbol names locate the relevant code even when line numbers move.
   never return a range-extension or SCC profile, and `v4l2r_CreateConfig()`
   fails them with `VA_STATUS_ERROR_UNSUPPORTED_PROFILE`.
 - Main negotiates `VA_RT_FORMAT_YUV420` and 8-bit CAPTURE buffers (NV12 or a
-  tiled 8-bit layout); Main10 negotiates `VA_RT_FORMAT_YUV420_10` and 10-bit
-  buffers (P010 or a tiled 10-bit layout). Any other RT format attribute is
-  refused with `VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT`. Main10 is offered only
-  when a decoder passed the P010 SPS probe (`hevc_10bit`).
+  tiled 8-bit layout). Main10 accepts both `VA_RT_FORMAT_YUV420` and
+  `VA_RT_FORMAT_YUV420_10`. Chromium probes with the former even when it
+  allocates P010 surfaces. The picture depth selects the CAPTURE layout
+  before streaming and must stay constant on that queue. Main10 is offered
+  only when a decoder passed the 10-bit SPS probe (`hevc_10bit`).
 - `format_infos[]` has an 8-bit 4:2:2 entry (NV16) and a 10-bit 4:2:2 entry
   (NV20), but neither has a VA FOURCC, so neither can be exported or read back
   through `vaDeriveImage`/`vaExportSurfaceHandle`. libva 2.20 also has no
@@ -63,7 +64,7 @@ promoted by this document.
 | Main, 8-bit 4:2:0 | `VAProfileHEVCMain`, `YUV420`, NV12 | K SPS depth 0/0, `chroma_format_idc` 1; A NV12 | Advertised; CAPTURE NV12; image/export contract in place | **Experimental** (not `supported`: the contract has no `supported` row) per [SUPPORT.md](SUPPORT.md) row `avd-m1-hevc-main-8-420`; evidence is the M1 T8103 r11 run R only, HEVC 144/147 with `RPS_E_qualcomm_5` and `VPSSPSPPS_A_MainConcept_1` still failing. |
 | Main10, 10-bit 4:2:0 | `VAProfileHEVCMain10`, `YUV420_10`, P010 | K SPS depth 2/2; A P010 | Advertised when the P010 probe passes; CAPTURE P010; 10-bit backing sized for references | **Experimental** per row `avd-m1-hevc-main10-10-420`; same single-device r11 evidence R, shared with the Main row's suite total. |
 | Equal 9-bit (or 11-bit) 4:2:0 | Representable in `VAPictureParameterBufferHEVC`; no HEVC profile below Main12 permits it | K SPS depth 1/1 for 9-bit, 3/3 for 11-bit; A `avd_hevc_get_image_fmt()` recognises only depth 0 and 2 and returns `AVD_IMG_FMT_ANY`; P 0015 returns `-EINVAL` for any depth other than 8 or 10 | `format_infos[]` has 8- and 10-bit layouts only, so no CAPTURE format exists on any backend; **refused** by the explicit depth set {8, 10} | **Unsupported: no CAPTURE layout.** The first review of this change found equal 9-bit under Main10 passing an equality-plus-maximum check and being staged; the set check and the `hevc-capability-picture` 9/9 and 11/11 regressions (AVD and generic contexts) close that. |
-| 8-bit pictures in a Main10 context | Same profile; HEVC Main10 decoders accept Main streams | K SPS depth 0/0 into a P010 CAPTURE queue | Accepted by the new check (depth below the negotiated maximum) | **Unchanged.** Clients pick the profile from `general_profile_idc`, so r11 vectors with 8-bit content under Main10 signalling reached the decoder this way. Rejecting it would lose passing vectors; it is left as before and is not separately qualified. |
+| 8-bit pictures in a Main10 context | Same profile; HEVC Main10 decoders accept Main streams | K SPS depth 0/0 with an 8-bit CAPTURE layout | Accepted before queue allocation | **Experimental.** An 8-bit picture does not request conversion of 10-bit output to NV12. |
 | Unequal luma/chroma depth (e.g. 10-bit luma, 9-bit chroma) | Representable in `VAPictureParameterBufferHEVC`; no profile allows it except range extensions | K SPS carries both depths; A (unpatched) forwards them to the firmware, which faults (H0 error) and resets the decoder for every context; P 0009 returns `-EINVAL` | **Refused** by `hevc_check_picture_format()` with `VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT` and a `unsupported` diagnostic (`op` `hevc-picture-format`) | **Unsupported: firmware reset.** `TSUNEQBD_A_MAIN10_Technicolor_2` remains `expected_rejection` in the r11 pass sets and support matrix. The known fault was **not** replayed for this decision. Software decoding is the alternative. |
 | Main12, 12-bit 4:2:0 | `VAProfileHEVCMain12`, `YUV420_12`, P012/P016 | K SPS depth 4/4; A returns `AVD_IMG_FMT_ANY` (no decoded format); P 0015 returns `-EINVAL` | Profile not advertised; no 12-bit `format_infos` entry, image layout or export path; picture refused if a client forces it through a Main10 config | **Unsupported: no backend output format and no driver output contract.** Depends on a kernel/firmware 12-bit decoded format that does not exist in A or P. |
 | 10-bit pictures in a Main (8-bit) context | Client misuse or a profile mismatch | K SPS depth 2/2 into an NV12 CAPTURE queue | **Refused** (depth exceeds the negotiated profile) | **Unsupported: buffers sized for 8-bit.** Previously the outcome depended on the kernel; now the same clean refusal on every backend. |

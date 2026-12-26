@@ -1289,7 +1289,7 @@ static VAStatus hevc_check_picture_format(struct v4l2r_context *ctx,
 {
 	unsigned int luma = 8 + pic->bit_depth_luma_minus8;
 	unsigned int chroma = 8 + pic->bit_depth_chroma_minus8;
-	unsigned int max_depth = ctx->bit_depth ? ctx->bit_depth : 8;
+	unsigned int max_depth = v4l2r_profile_bit_depth(ctx->profile);
 	const char *reason;
 
 	if (pic->pic_fields.bits.chroma_format_idc != 1 ||
@@ -1303,8 +1303,14 @@ static VAStatus hevc_check_picture_format(struct v4l2r_context *ctx,
 		reason = "bit depth without a CAPTURE layout";
 	else if (luma > max_depth)
 		reason = "bit depth exceeds the negotiated profile";
-	else
+	else if (ctx->streaming && luma != ctx->bit_depth)
+		reason = "bit depth changed with an active CAPTURE queue";
+	else {
+		/* The profile supplies a ceiling. Choose the CAPTURE layout
+		 * from the picture before the first queue allocation. */
+		ctx->bit_depth = luma;
 		return VA_STATUS_SUCCESS;
+	}
 
 	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_UNSUPPORTED,
 		   "hevc-picture-format", 0,

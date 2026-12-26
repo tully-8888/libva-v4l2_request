@@ -139,9 +139,11 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
 #if VA_CHECK_VERSION(1, 18, 0)
 	case VAProfileH264High10:
 #endif
-	case VAProfileHEVCMain10:
 	case VAProfileVP9Profile2:
 		return VA_RT_FORMAT_YUV420_10;
+	/* Main 10 also accepts 8-bit pictures. Chromium probes this profile
+	 * with YUV420, then allocates P010 for 10-bit streams. */
+	case VAProfileHEVCMain10:
 	case VAProfileAV1Profile0:
 		return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
 	default:
