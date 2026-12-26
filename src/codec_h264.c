@@ -29,6 +29,7 @@ enum {
 };
 
 struct h264_slice_info {
+	uint32_t first_mb_in_slice;
 	uint32_t nal_ref_idc;
 	uint32_t nal_unit_type;
 	bool idr;
@@ -138,7 +139,13 @@ static void h264_parse_slice_header(struct h264_context *codec,
 	}
 	info->idr = info->nal_unit_type == 5;
 
-	v4l2r_bits_ue(&b);				/* first_mb_in_slice */
+	/* VA carries only 16 bits here. An 8K picture has 129600
+	 * macroblocks, so later slices need the full value from the NAL. */
+	info->first_mb_in_slice = v4l2r_bits_ue(&b);
+	if (info->first_mb_in_slice >=
+	    ((uint64_t)pic->picture_width_in_mbs_minus1 + 1) *
+	    (pic->picture_height_in_mbs_minus1 + 1))
+		return;
 	slice_type = v4l2r_bits_ue(&b);
 	if (slice_type > 9)
 		return;
@@ -566,7 +573,7 @@ static void h264_fill_slice_params(struct v4l2r_context *ctx,
 		 * header_bit_size carries. */
 		.header_bit_size = info->valid ? info->header_bit_size :
 				   va_slice->slice_data_bit_offset,
-		.first_mb_in_slice = va_slice->first_mb_in_slice,
+		.first_mb_in_slice = info->first_mb_in_slice,
 		.slice_type = va_slice->slice_type % 5,
 		.redundant_pic_cnt = info->redundant_pic_cnt,
 		.cabac_init_idc = va_slice->cabac_init_idc,

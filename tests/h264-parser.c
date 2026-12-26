@@ -45,11 +45,34 @@ static void qp_translation(void)
     assert(!codec.have_pic);
 }
 
+static void wide_slice_address(void)
+{
+    /* IDR I slice with ue(65536), which wraps to zero in the VA field. */
+    const uint8_t nal[] = {0x65, 0x00, 0x00, 0x80, 0x00, 0xb8, 0x40, 0x80};
+    struct h264_context codec = {0};
+    struct v4l2r_context ctx = {.codec_priv = &codec};
+    VASliceParameterBufferH264 slice = {.slice_type = SLICE_I};
+    struct h264_slice_info info;
+    codec.va_pic.seq_fields.bits.frame_mbs_only_flag = 1;
+    codec.va_pic.picture_width_in_mbs_minus1 = 479;
+    codec.va_pic.picture_height_in_mbs_minus1 = 269;
+    h264_parse_slice_header(&codec, &slice, nal, sizeof(nal), &info);
+    assert(info.valid);
+    h264_fill_slice_params(&ctx, &slice, &info);
+    assert(codec.slice_params.first_mb_in_slice == 65536);
+
+    codec.va_pic.picture_width_in_mbs_minus1 = 255;
+    codec.va_pic.picture_height_in_mbs_minus1 = 255;
+    h264_parse_slice_header(&codec, &slice, nal, sizeof(nal), &info);
+    assert(!info.valid);
+}
+
 int main(void)
 {
     struct rlimit core = {0, 0};
     assert(!setrlimit(RLIMIT_CORE, &core));
     qp_translation();
+    wide_slice_address();
     /* IDR I slice: first_mb=0, type=2, PPS=0, frame_num=0, idr_pic_id=0,
      * POC=0, reference flags=0, QP delta=0. */
     uint8_t data[128] = {0x65, 0xb8, 0x40, 0x80};
